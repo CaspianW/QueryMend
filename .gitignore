@@ -1,0 +1,12 @@
+.venv/
+vendor/
+official/
+*.zip
+*.bin
+__pycache__/
+*.py[cod]
+outputs/
+models/
+adapters/
+.env
+.env.*

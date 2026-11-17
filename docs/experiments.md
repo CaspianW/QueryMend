@@ -1,0 +1,51 @@
+# Initial CPU experiments — 2026-11-17
+
+Environment: Windows, Python 3.12.10, sqlglot 27.29.0, four official runner workers.
+No live model, no GPU, no training. All runs use the unchanged official scorer,
+which replays the trace and requires passing all three database instances per task.
+
+## Validation (120 tasks)
+
+- Unchanged starter: 46 correct, 38.3333%, 0 mean tool calls; 27.05 seconds end-to-end.
+- Full QueryMend: 83 correct, 69.1667%, 3.2917 mean tool calls; 26.83 seconds end-to-end.
+- No cached hints: 49 correct, 40.8333%, 1.2833 mean tool calls; 15.22 seconds end-to-end.
+- No local AST repairs: 82 correct, 68.3333%, 3.05 mean tool calls; 21.37 seconds end-to-end.
+
+Removing hints loses 34 correct tasks relative to full; removing local repairs loses one net task.
+These are single-run controlled comparisons, not statistical significance or evidence that a component
+is universally necessary. Wall-clock measurements include subprocess startup; filesystem cache effects
+mean the faster full run versus starter is not evidence of a faster algorithm.
+
+## Test (240 tasks)
+
+The unchanged full implementation was evaluated once after the validation comparisons:
+162 correct, **67.5%**, 3.2042 mean tool calls. Prediction: 17.93 seconds; scoring: 29.92 seconds;
+end-to-end: 48.33 seconds. No changes were made based on test outcomes.
+Full score and prediction artifacts are local at `outputs/full/test-score.json` and `outputs/full/test.json`.
+These generated files are intentionally not Git-tracked; rerun the documented command to reproduce them.
+
+This is a Windows result, not a Linux resource-compliance measurement. CPU process time, peak/virtual
+memory, offline Linux verification and a complete submission report are still pending.
+
+## Integrity and checks
+
+- Official archive SHA-256 matched the published checksum; all 498 extracted files matched the archive.
+- `mp3_sql.check_data` verified all splits, hashes and schema separation.
+- Six unit/protocol tests passed, including replay, budget exhaustion, candidate deduplication,
+  feedback-driven repair and malicious/multiple-statement hint rejection.
+- Grading references were used only by official check_data/scoring, never by the agent.
+- Development assistance: OpenAI Codex. Shared cached hints are supplied by the official tools.
+
+## Reproduce
+
+After environment setup in README:
+
+```bash
+python scripts/evaluate.py --variant baseline
+python scripts/evaluate.py --variant full
+python scripts/evaluate.py --variant no-hints
+python scripts/evaluate.py --variant no-local-repairs
+python scripts/evaluate.py --variant full --split test
+```
+
+Keep future design choices on validation; retain this initial result as the baseline for later work.

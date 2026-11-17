@@ -50,6 +50,10 @@ python scripts/evaluate.py --variant no-local-repairs
 结果保存到 `outputs/<variant>/`：预测、官方完整 score JSON、平台和耗时记录。
 运行脚本只调用官方预测器和评分器，不修改其实现或评分逻辑。
 
+验证集失败诊断：`python scripts/diagnose.py`，复用四组已有的官方结果并核对哈希。
+详见 `docs/validation-diagnosis.md` 和 `docs/optimization-plan.md`。
+`--replay-candidates` 可选地用官方 scorer 重放全部已检查候选；需要稳定的运行环境。
+
 ## 文件组织
 
 - `submission/`：自己的 Agent 入口和配置，后续正式提交的核心源码。

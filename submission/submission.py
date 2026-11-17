@@ -4,6 +4,8 @@ Only observations enter the controller. No dataset, database, network, grading
 reference or task-ID lookup is used. The optional checkpoint holds switches only.
 """
 import json
+import itertools
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -47,10 +49,50 @@ def variants(sql, ordered):
     return results
 
 
+def projection_variants(sql, example):
+    """Reorder/subset existing expressions; never invent columns or example values."""
+    tree = parse_query(sql)
+    columns = example.get('columns', [])
+    if not isinstance(tree, exp.Select) or not columns:
+        return []
+    expressions = tree.expressions
+    n, k = len(expressions), len(columns)
+    if not 1 <= k <= n <= 4 or any(e.find(exp.Star) for e in expressions):
+        return []
+    # Ordinal GROUP/ORDER BY references would change meaning after reordering.
+    for clause in (tree.args.get('group'), tree.args.get('order')):
+        if clause and any(isinstance(e, exp.Literal) and not e.is_string
+                          for e in clause.walk()):
+            return []
+    def normalized(value):
+        return re.sub(r'[^a-z0-9]', '', value.lower())
+    def alignment(indices):
+        return sum(normalized(columns[j]) in {
+            normalized(expressions[i].alias_or_name),
+            normalized(expressions[i].sql(dialect='sqlite'))}
+            for j, i in enumerate(indices))
+    orders = list(itertools.permutations(range(n), k))
+    orders.sort(key=lambda indices: -alignment(indices))
+    result = []
+    for indices in orders:
+        if indices == tuple(range(n)):
+            continue
+        selected = [expressions[i].copy() for i in indices]
+        # Removing the only aggregate can turn one row into many rows.
+        if (any(e.find(exp.AggFunc) for e in expressions)
+                and not any(e.find(exp.AggFunc) for e in selected)):
+            continue
+        changed = tree.copy()
+        changed.set('expressions', selected)
+        result.append(changed.sql(dialect='sqlite'))
+    return result[:12]
+
+
 class QueryMendAgent:
-    def __init__(self, use_hints=True, local_repairs=True):
+    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False):
         self.use_hints = use_hints
         self.local_repairs = local_repairs
+        self.projection_repairs = projection_repairs
 
     def act(self, observation):
         original = observation['issue_sql']
@@ -88,6 +130,14 @@ class QueryMendAgent:
                     if identity(sql) not in seen:
                         return {'tool': 'check', 'sql': sql}
 
+        if not passed and self.projection_repairs and observation['remaining']:
+            for event in checked:
+                if (event['observation'].get('ok') and
+                        (event['sql'] == original or event['sql'] in candidates)):
+                    for sql in projection_variants(event['sql'], observation['example']):
+                        if identity(sql) not in seen:
+                            return {'tool': 'check', 'sql': sql}
+
         pool = passed or [event for event in checked if event['observation'].get('ok')]
         if pool:
             best = max(pool, key=lambda e: (votes[identity(e['sql'])], e['sql'] == original))
@@ -97,7 +147,7 @@ class QueryMendAgent:
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

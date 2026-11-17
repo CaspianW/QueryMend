@@ -1,6 +1,6 @@
 import unittest
 
-from submission.submission import QueryMendAgent, parse_query
+from submission.submission import QueryMendAgent, parse_query, projection_variants
 from mp3_sql.environment import rollout, replay
 
 
@@ -55,6 +55,35 @@ class ProtocolTests(unittest.TestCase):
 
     def test_multi_statement_rejected(self):
         self.assertIsNone(parse_query('SELECT 1; SELECT 2'))
+
+    def test_projection_order_preserves_filter(self):
+        result = projection_variants('SELECT MIN(x), MAX(x) FROM t WHERE y > 7',
+                                     {'columns': ['MAX(x)', 'MIN(x)']})
+        self.assertEqual(result[0], 'SELECT MAX(x), MIN(x) FROM t WHERE y > 7')
+
+    def test_projection_subset(self):
+        result = projection_variants('SELECT id, name, age FROM t', {'columns': ['name']})
+        self.assertEqual(result[0], 'SELECT name FROM t')
+
+    def test_projection_ordinal_and_star_are_skipped(self):
+        self.assertEqual(projection_variants('SELECT a, b FROM t ORDER BY 1',
+                                            {'columns': ['b', 'a']}), [])
+        self.assertEqual(projection_variants('SELECT * FROM t', {'columns': ['a']}), [])
+
+    def test_projection_does_not_remove_only_aggregate(self):
+        result = projection_variants('SELECT name, COUNT(*) FROM t', {'columns': ['name']})
+        self.assertNotIn('SELECT name FROM t', result)
+
+    def test_projection_repair_uses_tool_feedback_and_replays(self):
+        row = {'id': 'synthetic-projection', 'question': 'Give maximum then minimum',
+               'issue_sql': 'SELECT MIN(x), MAX(x) FROM t',
+               'example': {'columns': ['MAX(x)', 'MIN(x)']}, 'ordered': False}
+        tools = FakeTools([], {'SELECT MAX(x), MIN(x) FROM t'})
+        result = rollout(row, tools, QueryMendAgent(projection_repairs=True))
+        self.assertEqual(result['sql'], 'SELECT MAX(x), MIN(x) FROM t')
+        self.assertEqual(replay(row, tools, result), result['sql'])
+        disabled = rollout(row, tools, QueryMendAgent(projection_repairs=False))
+        self.assertEqual(disabled['sql'], row['issue_sql'])
 
 
 if __name__ == '__main__':

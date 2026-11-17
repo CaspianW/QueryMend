@@ -14,7 +14,8 @@ PACKAGE = ROOT / 'vendor' / 'MP3_SQL_student_package'
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--split', choices=['train', 'validation', 'test'], default='validation')
-    parser.add_argument('--variant', choices=['baseline', 'full', 'no-hints', 'no-local-repairs'], default='full')
+    parser.add_argument('--variant', choices=['baseline', 'full', 'no-hints', 'no-local-repairs', 'projection'], default='full')
+    parser.add_argument('--workers', type=int, choices=[1, 2, 4], default=4)
     args = parser.parse_args()
     env = dict(os.environ, PYTHONUTF8='1', PYTHONPATH=str(PACKAGE))
     out = ROOT / 'outputs' / args.variant
@@ -22,7 +23,7 @@ def main():
     predictions = out / f'{args.split}.json'
     score = out / f'{args.split}-score.json'
     command = [sys.executable, '-m', 'mp3_sql.predict', '--split', args.split,
-               '--workers', '4', '--output', str(predictions)]
+               '--workers', str(args.workers), '--output', str(predictions)]
     if args.variant != 'baseline':
         config = ROOT / ('submission/config.json' if args.variant == 'full'
                          else f'configs/{args.variant}.json')
@@ -30,11 +31,11 @@ def main():
     started = time.perf_counter()
     subprocess.run(command, cwd=ROOT, env=env, check=True)
     subprocess.run([sys.executable, '-m', 'mp3_sql.score', '--split', args.split,
-                    '--workers', '4', '--predictions', str(predictions), '--output', str(score)],
+                    '--workers', str(args.workers), '--predictions', str(predictions), '--output', str(score)],
                    cwd=ROOT, env=env, check=True)
     result = json.loads(score.read_text(encoding='utf-8'))
     summary = {key: result[key] for key in ['split', 'n', 'correct', 'accuracy', 'mean_tool_calls']}
-    summary.update(variant=args.variant, elapsed_seconds=time.perf_counter() - started,
+    summary.update(variant=args.variant, workers=args.workers, elapsed_seconds=time.perf_counter() - started,
                    platform=sys.platform, python=sys.version)
     (out / f'{args.split}-run.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(summary, indent=2))

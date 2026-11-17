@@ -54,6 +54,10 @@ python scripts/evaluate.py --variant no-local-repairs
 详见 `docs/validation-diagnosis.md` 和 `docs/optimization-plan.md`。
 `--replay-candidates` 可选地用官方 scorer 重放全部已检查候选；需要稳定的运行环境。
 
+输出列重排/裁剪版本：`python scripts/evaluate.py --variant projection --workers 1`。
+验证集达到 90/120（75%），比 v1 多对 7 题、无回退。但本机耗时超过官方限制，尚不可作为
+通过复现要求的最终版本；`full` 保留 v1 基线。详情见 `docs/projection-experiment.md`。
+
 ## 文件组织
 
 - `submission/`：自己的 Agent 入口和配置，后续正式提交的核心源码。

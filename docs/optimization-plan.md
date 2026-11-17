@@ -24,3 +24,8 @@ agent performance claim. Its results must never be loaded by the agent or fitted
 Initial findings are recorded in validation-diagnosis.md. Next implementation priority is projection
 order/shape repair, followed by conservative selection and schema-assisted repairs. This supersedes
 the tentative order in item 2; all are still untested proposals.
+
+Projection repair is now implemented as the `projection` variant: official validation 90/120,
+seven gains and no losses versus v1. See projection-experiment.md. Candidate selection/schema repair
+remain pending. Runtime investigation now takes priority: the completed single-worker run exceeded
+the CPU time budget, so the accuracy gain alone does not establish submission eligibility.

@@ -4,7 +4,7 @@ on:
     inputs:
       variant:
         type: choice
-        options: [projection, selection, schema, fk, grouped, early, combined, memo, count, casefold, jointrim, groupkey, aggregate, boundary, toplimit, unlimit, sortwords, textmatch, keepjoin, jointext]
+        options: [projection, selection, schema, fk, grouped, early, combined, memo, count, casefold, jointrim, groupkey, aggregate, boundary, toplimit, unlimit, sortwords, textmatch, keepjoin, jointext, frequency, rowcount, groupdrop, setdiff, groupunique]
         default: projection
       split:
         type: choice

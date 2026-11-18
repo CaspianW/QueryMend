@@ -144,6 +144,18 @@ def column_repairs(sql, missing, schema, fk=False):
 
 def semantic_variants(sql, mode, example, question):
     tree = parse_query(sql)
+    if mode == 'frequency' and isinstance(tree, exp.Select):
+        # Rebuild a frequency question from its projected key and base table.
+        match = re.search(r'\bat least (two|three|four|five|[2-9])\b', question, re.I)
+        source = tree.args.get('from') or tree.args.get('from_')
+        if (match and source and isinstance(source.this, exp.Table) and not tree.args.get('joins')
+                and len(tree.expressions) == 1 and isinstance(tree.expressions[0].unalias(), exp.Column)):
+            token = match[1].lower()
+            threshold = dict(two=2, three=3, four=4, five=5).get(token, token)
+            col = tree.expressions[0].unalias()
+            query = exp.select(col.copy()).from_(source.this.copy()).group_by(col.copy())
+            yield query.having(exp.GTE(this=exp.Count(this=exp.Star()), expression=exp.Literal.number(threshold))).sql(dialect='sqlite')
+        return
     if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
         return
     if mode == 'casefold':
@@ -222,6 +234,36 @@ def semantic_variants(sql, mode, example, question):
                     target = list(changed.find_all(exp.EQ))[i]
                     target.replace(exp.Like(this=target.this.copy(), expression=exp.Literal.string('%' + value.this + '%')))
                     yield changed.sql(dialect='sqlite')
+
+
+    elif mode == 'rowcount':
+        for i, count in enumerate(tree.find_all(exp.Count)):
+            if isinstance(count.this, exp.Column):
+                changed = tree.copy()
+                list(changed.find_all(exp.Count))[i].set('this', exp.Star())
+                yield changed.sql(dialect='sqlite')
+    elif mode == 'groupdrop':
+        if tree.args.get('group') and not tree.args.get('having') and not re.search(r'\b(each|per|every)\b', question, re.I):
+            if all(e.find(exp.AggFunc) for e in tree.expressions):
+                tree.set('group', None)
+                yield tree.sql(dialect='sqlite')
+    elif mode == 'setdiff':
+        # Exclude entity keys via EXCEPT, avoiding NOT IN's treatment of NULLs.
+        where = tree.args.get('where')
+        if where and re.search(r'\b(never|not)\b', question, re.I):
+            pred = where.this
+            positive = pred.this if isinstance(pred, exp.Not) else None
+            if isinstance(pred, exp.NEQ):
+                positive = exp.EQ(this=pred.this.copy(), expression=pred.expression.copy())
+            if positive is not None and not tree.args.get('group') and not tree.args.get('limit') and not tree.args.get('order'):
+                left, right = tree.copy(), tree.copy()
+                left.set('where', None)
+                right.set('where', exp.Where(this=positive.copy()))
+                yield exp.Except(this=left, expression=right, distinct=True).sql(dialect='sqlite')
+    elif mode == 'groupunique':
+        if tree.args.get('group') and not tree.args.get('distinct'):
+            tree.set('distinct', exp.Distinct())
+            yield tree.sql(dialect='sqlite')
 
 
 def single_table_form(sql):
@@ -374,7 +416,7 @@ class QueryMendAgent:
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair', 'casefold', 'jointrim', 'groupkey', 'aggregate', 'boundary', 'toplimit', 'unlimit', 'sortwords', 'textmatch', 'keepjoin'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair', 'casefold', 'jointrim', 'groupkey', 'aggregate', 'boundary', 'toplimit', 'unlimit', 'sortwords', 'textmatch', 'keepjoin', 'frequency', 'rowcount', 'groupdrop', 'setdiff', 'groupunique'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

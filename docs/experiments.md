@@ -59,3 +59,13 @@ On the full test split, memo scored 173/240 with 795 calls in 35.81 seconds. Gro
 ## Five semantic repair variants
 
 All five extend memo independently. On validation, memo scored 93/120 with 400 calls. Casefold scored 93 with 404 calls, jointrim 95 with 403 calls, and groupkey, aggregate and boundary each 93 with 400 calls. Only jointrim changed correctness (two gains, zero losses). Selected on validation, jointrim scored 174/240 on test with 1 gains and 0 losses against memo, in 29.85 seconds. Removing a join can change filtering and multiplicity even when its columns are unused. Every proposed edit requires a fresh public check. Official test run: https://github.com/CaspianW/QueryMend/actions/runs/44259978355
+
+## Join preference and text matching
+
+Against jointrim (95/120, 403 calls), toplimit, unlimit and sortwords matched all outcomes and costs. Keepjoin gained one task without extra calls. Textmatch gained a different task with four extra calls. The combined jointext configuration was selected on validation before testing.
+
+validation: 97/120, 2 gains, 0 losses, 407 calls.
+
+test: 176/240, 2 gains, 0 losses, 808 calls.
+
+Linux test prediction and scoring took 47.26 seconds. https://github.com/CaspianW/QueryMend/actions/runs/44260833059

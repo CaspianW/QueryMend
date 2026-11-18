@@ -69,3 +69,13 @@ validation: 97/120, 2 gains, 0 losses, 407 calls.
 test: 176/240, 2 gains, 0 losses, 808 calls.
 
 Linux test prediction and scoring took 47.26 seconds. https://github.com/CaspianW/QueryMend/actions/runs/44260833059
+
+## Frequency and exclusion experiments
+
+Relative to jointext (97/120, 407 calls), frequency and setdiff each gained one different validation task with no losses (408 and 409 calls). Rowcount and groupdrop matched baseline outcomes and costs. Groupunique used one extra call without a gain. The validation-selected combination was evaluated on test.
+
+validation: 99/120, 2 gains and 0 losses, 410 calls, 15.96 seconds.
+
+test: 176/240, 0 gains and 0 losses, 808 calls, 43.90 seconds.
+
+Official test run: https://github.com/CaspianW/QueryMend/actions/runs/44264472439

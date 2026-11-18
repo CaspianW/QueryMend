@@ -4,6 +4,7 @@ Only observations enter the controller. No dataset, database, network, grading
 reference or task-ID lookup is used. The optional checkpoint holds switches only.
 """
 import json
+from difflib import SequenceMatcher
 import itertools
 import re
 from collections import Counter
@@ -88,8 +89,33 @@ def projection_variants(sql, example):
     return result[:12]
 
 
+def column_repairs(sql, missing, schema):
+    tree = parse_query(sql)
+    if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
+        return
+    targets = [col for col in tree.find_all(exp.Column)
+               if ".".join(part.name for part in col.parts).casefold() == missing.casefold()]
+    if not targets:
+        return
+    catalog = {table['name'].casefold(): table['columns'] for table in schema}
+    choices = []
+    for table in tree.find_all(exp.Table):
+        for field in catalog.get(table.name.casefold(), []):
+            name = field['name']
+            similarity = SequenceMatcher(None, targets[0].name.casefold(), name.casefold()).ratio()
+            if similarity >= 0.65:
+                choices.append((similarity, table.alias_or_name, name))
+    for _, alias, name in sorted(choices, reverse=True)[:3]:
+        changed = tree.copy()
+        for col in changed.find_all(exp.Column):
+            if ".".join(part.name for part in col.parts).casefold() == missing.casefold():
+                col.replace(exp.column(name, table=alias, quoted=True))
+        yield changed.sql(dialect='sqlite')
+
+
 class QueryMendAgent:
-    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False):
+    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False):
+        self.schema_repairs = schema_repairs
         self.use_hints = use_hints
         self.local_repairs = local_repairs
         self.projection_repairs = projection_repairs
@@ -139,6 +165,21 @@ class QueryMendAgent:
                         if identity(sql) not in seen:
                             return {'tool': 'check', 'sql': sql}
 
+        if self.schema_repairs and not passed and observation['remaining']:
+            schema = next((e['observation'] for e in history if e['tool'] == 'schema'), None)
+            for event in reversed(checked):
+                error = event['observation'].get('error') or {}
+                match = re.fullmatch(r'no such column: ([\w.]+)', error.get('message', ''))
+                if not match:
+                    continue
+                if schema is None:
+                    if observation['remaining'] >= 2:
+                        return {'tool': 'schema'}
+                    break
+                for sql in column_repairs(event['sql'], match[1], schema):
+                    if identity(sql) not in seen:
+                        return {'tool': 'check', 'sql': sql}
+
         pool = passed or [event for event in checked if event['observation'].get('ok')]
         if pool:
             best = max(pool, key=lambda e: (votes[identity(e['sql'])], e['sql'] == original))
@@ -156,7 +197,7 @@ class QueryMendAgent:
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

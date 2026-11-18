@@ -4,7 +4,7 @@ on:
     inputs:
       variant:
         type: choice
-        options: [projection, selection]
+        options: [projection, selection, schema]
         default: projection
       split:
         type: choice

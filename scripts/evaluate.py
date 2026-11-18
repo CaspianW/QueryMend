@@ -14,7 +14,7 @@ PACKAGE = ROOT / 'vendor' / 'MP3_SQL_student_package'
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--split', choices=['train', 'validation', 'test'], default='validation')
-    parser.add_argument('--variant', choices=['baseline', 'full', 'no-hints', 'no-local-repairs', 'projection', 'selection'], default='full')
+    parser.add_argument('--variant', choices=['baseline', 'full', 'no-hints', 'no-local-repairs', 'projection', 'selection', 'schema'], default='full')
     parser.add_argument('--workers', type=int, choices=[1, 2, 4], default=4)
     args = parser.parse_args()
     env = dict(os.environ, PYTHONUTF8='1', PYTHONPATH=str(PACKAGE))

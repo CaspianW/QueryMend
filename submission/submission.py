@@ -142,8 +142,64 @@ def column_repairs(sql, missing, schema, fk=False):
         yield changed.sql(dialect='sqlite')
 
 
+def semantic_variants(sql, mode, example, question):
+    tree = parse_query(sql)
+    if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
+        return
+    if mode == 'casefold':
+        for i, predicate in enumerate(tree.find_all(exp.EQ)):
+            if isinstance(predicate.this, exp.Column) and isinstance(predicate.expression, exp.Literal) and predicate.expression.is_string:
+                changed = tree.copy()
+                target = list(changed.find_all(exp.EQ))[i]
+                target.set('this', exp.Lower(this=target.this.copy()))
+                target.set('expression', exp.Lower(this=target.expression.copy()))
+                yield changed.sql(dialect='sqlite')
+    elif mode == 'jointrim':
+        joins = tree.args.get('joins', [])
+        if len(joins) == 1 and isinstance(joins[0].this, exp.Table):
+            changed = tree.copy()
+            changed.set('joins', [])
+            alias = joins[0].this.alias_or_name.casefold()
+            if all(c.table and c.table.casefold() != alias for c in changed.find_all(exp.Column)):
+                yield changed.sql(dialect='sqlite')
+    elif mode == 'groupkey':
+        group = tree.args.get('group')
+        if group and len(tree.expressions) + 1 == len(example.get('columns', [])):
+            for key in group.expressions:
+                if isinstance(key, exp.Column) and all(key != e.unalias() for e in tree.expressions):
+                    for pos in range(len(tree.expressions) + 1):
+                        changed = tree.copy()
+                        fields = list(changed.expressions)
+                        fields.insert(pos, key.copy())
+                        changed.set('expressions', fields)
+                        yield changed.sql(dialect='sqlite')
+    elif mode == 'aggregate':
+        functions = [(r'\b(average|mean)\b', exp.Avg), (r'\b(total|sum)\b', exp.Sum),
+                     (r'\b(maximum|highest)\b', exp.Max), (r'\b(minimum|lowest)\b', exp.Min)]
+        aggs = list(tree.find_all(exp.AggFunc))
+        if len(aggs) == 1 and isinstance(aggs[0].this, exp.Column):
+            for pattern, func in functions:
+                if re.search(pattern, question, re.I) and not isinstance(aggs[0], func):
+                    changed = tree.copy()
+                    target = changed.find(exp.AggFunc)
+                    target.replace(func(this=target.this.copy()))
+                    yield changed.sql(dialect='sqlite')
+    elif mode == 'boundary':
+        pairs = [(r'\bat least\b', exp.GT, exp.GTE), (r'\bat most\b', exp.LT, exp.LTE),
+                 (r'\b(more than|above)\b', exp.GTE, exp.GT), (r'\b(less than|below)\b', exp.LTE, exp.LT)]
+        for pattern, old, new in pairs:
+            if re.search(pattern, question, re.I):
+                for i, predicate in enumerate(tree.find_all(old)):
+                    if isinstance(predicate.expression, exp.Literal) and not predicate.expression.is_string:
+                        changed = tree.copy()
+                        target = list(changed.find_all(old))[i]
+                        target.replace(new(this=target.this.copy(), expression=target.expression.copy()))
+                        yield changed.sql(dialect='sqlite')
+
+
 class QueryMendAgent:
-    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False, fk=False, grouped=False, early=False, memo=False, count_repair=False):
+    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False, fk=False, grouped=False, early=False, memo=False, count_repair=False, **experiments):
+        self.experiments = [name for name, enabled in experiments.items() if enabled]
         self.key = lru_cache(maxsize=64)(identity) if memo else identity
         self.count_repair = count_repair
         self.fk, self.grouped, self.early = fk, grouped, early
@@ -244,6 +300,15 @@ class QueryMendAgent:
                 if self.key(sql) not in seen:
                     return {'tool': 'check', 'sql': sql}
 
+        if self.experiments and not passed and observation['remaining']:
+            for event in checked:
+                if not event['observation'].get('ok') or event['sql'] not in [original, *suggestions]:
+                    continue
+                for mode in self.experiments:
+                    for sql in semantic_variants(event['sql'], mode, observation['example'], observation['task']['question']):
+                        if self.key(sql) not in seen and len(sql.encode()) <= 16000:
+                            return {'tool': 'check', 'sql': sql}
+
         pool = passed or [event for event in checked if event['observation'].get('ok')]
         if pool:
             best = max(pool, key=lambda e: (votes[self.key(e['sql'])], e['sql'] == original))
@@ -261,7 +326,7 @@ class QueryMendAgent:
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair', 'casefold', 'jointrim', 'groupkey', 'aggregate', 'boundary'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

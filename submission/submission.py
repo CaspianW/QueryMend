@@ -197,6 +197,46 @@ def semantic_variants(sql, mode, example, question):
                         yield changed.sql(dialect='sqlite')
 
 
+    elif mode == 'toplimit':
+        top = re.search(r'\btop\s+([1-9]\d?)\b', question, re.I)
+        if top and tree.args.get('order'):
+            yield tree.limit(int(top[1])).sql(dialect='sqlite')
+    elif mode == 'unlimit':
+        if tree.args.get('limit') and re.search(r'\b(all|each|every)\b', question, re.I):
+            tree.set('limit', None)
+            yield tree.sql(dialect='sqlite')
+    elif mode == 'sortwords':
+        direction = re.search(r'\b(descending|ascending|alphabetical)\b', question, re.I)
+        if direction and tree.args.get('order'):
+            for item in tree.args['order'].expressions:
+                desc = direction[1].lower() == 'descending'
+                item.set('desc', desc)
+                item.set('nulls_first', not desc)
+            yield tree.sql(dialect='sqlite')
+    elif mode == 'textmatch':
+        for i, predicate in enumerate(tree.find_all(exp.EQ)):
+            value = predicate.expression
+            if isinstance(predicate.this, exp.Column) and isinstance(value, exp.Literal) and value.is_string:
+                if value.this and value.this.casefold() in question.casefold() and not any(c in value.this for c in '%_'):
+                    changed = tree.copy()
+                    target = list(changed.find_all(exp.EQ))[i]
+                    target.replace(exp.Like(this=target.this.copy(), expression=exp.Literal.string('%' + value.this + '%')))
+                    yield changed.sql(dialect='sqlite')
+
+
+def single_table_form(sql):
+    tree = parse_query(sql)
+    if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Table))) != 1 or len(list(tree.find_all(exp.Select))) != 1:
+        return None
+    table = tree.find(exp.Table)
+    for col in tree.find_all(exp.Column):
+        if col.table and col.table.casefold() != table.alias_or_name.casefold():
+            return None
+        col.set('table', None)
+    table.set('alias', None)
+    return tree.sql(dialect='sqlite', normalize=True)
+
+
 class QueryMendAgent:
     def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False, fk=False, grouped=False, early=False, memo=False, count_repair=False, **experiments):
         self.experiments = [name for name, enabled in experiments.items() if enabled]
@@ -305,6 +345,8 @@ class QueryMendAgent:
                 if not event['observation'].get('ok') or event['sql'] not in [original, *suggestions]:
                     continue
                 for mode in self.experiments:
+                    if mode == 'keepjoin':
+                        continue
                     for sql in semantic_variants(event['sql'], mode, observation['example'], observation['task']['question']):
                         if self.key(sql) not in seen and len(sql.encode()) <= 16000:
                             return {'tool': 'check', 'sql': sql}
@@ -320,13 +362,19 @@ class QueryMendAgent:
                     tree.set('distinct', None)
                     if tree.sql(dialect='sqlite') == self.key(original):
                         return {'tool': 'submit', 'sql': original}
+            if ('keepjoin' in self.experiments and best['sql'] != original
+                    and any(e['sql'] == original for e in passed)):
+                form = single_table_form(original)
+                if form and any(single_table_form(sql) == form for sql in
+                                semantic_variants(best['sql'], 'jointrim', {}, '')):
+                    return {'tool': 'submit', 'sql': original}
             return {'tool': 'submit', 'sql': best['sql']}
         return {'tool': 'submit', 'sql': original}
 
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair', 'casefold', 'jointrim', 'groupkey', 'aggregate', 'boundary'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair', 'casefold', 'jointrim', 'groupkey', 'aggregate', 'boundary', 'toplimit', 'unlimit', 'sortwords', 'textmatch', 'keepjoin'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

@@ -50,7 +50,7 @@ def variants(sql, ordered):
     return results
 
 
-def projection_variants(sql, example):
+def projection_variants(sql, example, grouped=False):
     """Reorder/subset existing expressions; never invent columns or example values."""
     tree = parse_query(sql)
     columns = example.get('columns', [])
@@ -58,7 +58,7 @@ def projection_variants(sql, example):
         return []
     expressions = tree.expressions
     n, k = len(expressions), len(columns)
-    if not 1 <= k <= n <= 4 or any(e.find(exp.Star) for e in expressions):
+    if not 1 <= k <= n <= 4 or any(e.find(exp.Star) and not (grouped and isinstance(e.unalias(), exp.Count)) for e in expressions):
         return []
     # Ordinal GROUP/ORDER BY references would change meaning after reordering.
     for clause in (tree.args.get('group'), tree.args.get('order')):
@@ -81,15 +81,22 @@ def projection_variants(sql, example):
         selected = [expressions[i].copy() for i in indices]
         # Removing the only aggregate can turn one row into many rows.
         if (any(e.find(exp.AggFunc) for e in expressions)
-                and not any(e.find(exp.AggFunc) for e in selected)):
+                and not any(e.find(exp.AggFunc) for e in selected)
+                and not (grouped and tree.args.get("group"))):
             continue
         changed = tree.copy()
+        if grouped and changed.args.get('order'):
+            removed = {e.alias.casefold(): e.unalias() for i, e in enumerate(expressions)
+                       if i not in indices and e.alias}
+            for col in list(changed.args['order'].find_all(exp.Column)):
+                if not col.table and col.name.casefold() in removed:
+                    col.replace(removed[col.name.casefold()].copy())
         changed.set('expressions', selected)
         result.append(changed.sql(dialect='sqlite'))
     return result[:12]
 
 
-def column_repairs(sql, missing, schema):
+def column_repairs(sql, missing, schema, fk=False):
     tree = parse_query(sql)
     if not isinstance(tree, exp.Select) or len(list(tree.find_all(exp.Select))) != 1:
         return
@@ -105,6 +112,27 @@ def column_repairs(sql, missing, schema):
             similarity = SequenceMatcher(None, targets[0].name.casefold(), name.casefold()).ratio()
             if similarity >= 0.65:
                 choices.append((similarity, table.alias_or_name, name))
+    if fk:
+        tables = {t.name.casefold(): t.alias_or_name for t in tree.find_all(exp.Table)}
+        field = targets[0].name.casefold()
+        for source in schema:
+            for key in source['foreign_keys']:
+                for first, left, second, right in [
+                    (source['name'], key['from'], key['table'], key['to']),
+                    (key['table'], key['to'], source['name'], key['from'])
+                ]:
+                    if first.casefold() not in tables or second.casefold() in tables or not right:
+                        continue
+                    names = [c['name'] for c in catalog.get(second.casefold(), []) if c['name'].casefold() == field]
+                    if not names:
+                        continue
+                    on = exp.column(left, table=tables[first.casefold()], quoted=True).eq(
+                        exp.column(right, table=second, quoted=True))
+                    changed = tree.join(exp.Table(this=exp.to_identifier(second, quoted=True)), on=on)
+                    for col in changed.find_all(exp.Column):
+                        if ".".join(part.name for part in col.parts).casefold() == missing.casefold():
+                            col.replace(exp.column(names[0], table=second, quoted=True))
+                    yield changed.sql(dialect='sqlite')
     for _, alias, name in sorted(choices, reverse=True)[:3]:
         changed = tree.copy()
         for col in changed.find_all(exp.Column):
@@ -114,7 +142,8 @@ def column_repairs(sql, missing, schema):
 
 
 class QueryMendAgent:
-    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False):
+    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False, fk=False, grouped=False, early=False):
+        self.fk, self.grouped, self.early = fk, grouped, early
         self.schema_repairs = schema_repairs
         self.use_hints = use_hints
         self.local_repairs = local_repairs
@@ -139,6 +168,15 @@ class QueryMendAgent:
         candidates = list(dict.fromkeys(suggestions))
         # Stable ordering: consensus first; preserve hint order for ties.
         candidates.sort(key=lambda sql: -votes[identity(sql)])
+        if self.early:
+            # A passing top-voted candidate cannot lose to any lower-ranked hint.
+            for sql in candidates:
+                match = next((e for e in checked if identity(e['sql']) == identity(sql)), None)
+                if match is None:
+                    break
+                if match['observation'].get('matches_example'):
+                    candidates = []  # use the existing final selection and tie-breaker
+                    break
         if observation['remaining']:
             for sql in candidates:
                 if identity(sql) not in seen:
@@ -161,7 +199,7 @@ class QueryMendAgent:
             for event in checked:
                 if (event['observation'].get('ok') and
                         (event['sql'] == original or event['sql'] in candidates)):
-                    for sql in projection_variants(event['sql'], observation['example']):
+                    for sql in projection_variants(event['sql'], observation['example'], self.grouped):
                         if identity(sql) not in seen:
                             return {'tool': 'check', 'sql': sql}
 
@@ -176,7 +214,7 @@ class QueryMendAgent:
                     if observation['remaining'] >= 2:
                         return {'tool': 'schema'}
                     break
-                for sql in column_repairs(event['sql'], match[1], schema):
+                for sql in column_repairs(event['sql'], match[1], schema, self.fk):
                     if identity(sql) not in seen:
                         return {'tool': 'check', 'sql': sql}
 
@@ -197,7 +235,7 @@ class QueryMendAgent:
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

@@ -49,3 +49,9 @@ python scripts/evaluate.py --variant full --split test
 ```
 
 Keep future design choices on validation; retain this initial result as the baseline for later work.
+
+## Combined controller experiments (18 November)
+
+All three variants scored 93/120 on official Linux validation. Compared with grouped (419 calls), combined used 400, memo used 400 and count used 401. Combined adds ranked early stopping, memo also caches SQL identities per episode, and count additionally checks a count/distinct rewrite. Memo was selected on validation for full evaluation.
+
+On the full test split, memo scored 173/240 with 795 calls in 35.81 seconds. Grouped scored 173/240 with 822 calls in 43.81 seconds on a separate runner. A local controller-only comparison over 539 saved observations produced identical actions for combined and memo. Median times over three passes each were 4.71 and 1.30 seconds respectively. Reproduce the official run with python scripts/evaluate.py --variant memo --split test --workers 4.

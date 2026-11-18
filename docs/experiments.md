@@ -55,3 +55,7 @@ Keep future design choices on validation; retain this initial result as the base
 All three variants scored 93/120 on official Linux validation. Compared with grouped (419 calls), combined used 400, memo used 400 and count used 401. Combined adds ranked early stopping, memo also caches SQL identities per episode, and count additionally checks a count/distinct rewrite. Memo was selected on validation for full evaluation.
 
 On the full test split, memo scored 173/240 with 795 calls in 35.81 seconds. Grouped scored 173/240 with 822 calls in 43.81 seconds on a separate runner. A local controller-only comparison over 539 saved observations produced identical actions for combined and memo. Median times over three passes each were 4.71 and 1.30 seconds respectively. Reproduce the official run with python scripts/evaluate.py --variant memo --split test --workers 4.
+
+## Five semantic repair variants
+
+All five extend memo independently. On validation, memo scored 93/120 with 400 calls. Casefold scored 93 with 404 calls, jointrim 95 with 403 calls, and groupkey, aggregate and boundary each 93 with 400 calls. Only jointrim changed correctness (two gains, zero losses). Selected on validation, jointrim scored 174/240 on test with 1 gains and 0 losses against memo, in 29.85 seconds. Removing a join can change filtering and multiplicity even when its columns are unused. Every proposed edit requires a fresh public check. Official test run: https://github.com/CaspianW/QueryMend/actions/runs/44259978355

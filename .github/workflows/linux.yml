@@ -1,5 +1,15 @@
 name: Linux CPU reproduction
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        type: choice
+        options: [projection, selection]
+        default: projection
+      split:
+        type: choice
+        options: [validation, test]
+        default: validation
 permissions:
   contents: read
 jobs:
@@ -16,8 +26,8 @@ jobs:
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')
           ulimit -v 2097152
-          /usr/bin/time -v timeout 180 taskset -c "$cpus" python scripts/evaluate.py --variant projection --split test --workers 4
+          /usr/bin/time -v timeout 180 taskset -c "$cpus" python scripts/evaluate.py --variant ${{ inputs.variant }} --split ${{ inputs.split }} --workers 4
       - uses: actions/upload-artifact@v4
         with:
-          name: projection-linux-test
-          path: outputs/projection/
+          name: ${{ inputs.variant }}-linux-${{ inputs.split }}
+          path: outputs/${{ inputs.variant }}/

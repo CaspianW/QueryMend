@@ -89,10 +89,11 @@ def projection_variants(sql, example):
 
 
 class QueryMendAgent:
-    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False):
+    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False):
         self.use_hints = use_hints
         self.local_repairs = local_repairs
         self.projection_repairs = projection_repairs
+        self.conservative_distinct = conservative_distinct
 
     def act(self, observation):
         original = observation['issue_sql']
@@ -141,13 +142,21 @@ class QueryMendAgent:
         pool = passed or [event for event in checked if event['observation'].get('ok')]
         if pool:
             best = max(pool, key=lambda e: (votes[identity(e['sql'])], e['sql'] == original))
+            if (self.conservative_distinct and passed and best['sql'] != original
+                    and any(event['sql'] == original for event in passed)
+                    and not re.search(r'\b(distinct|unique|different)\b', observation['task']['question'], re.I)):
+                tree = parse_query(best['sql'])
+                if isinstance(tree, exp.Select) and tree.args.get('distinct'):
+                    tree.set('distinct', None)
+                    if tree.sql(dialect='sqlite') == identity(original):
+                        return {'tool': 'submit', 'sql': original}
             return {'tool': 'submit', 'sql': best['sql']}
         return {'tool': 'submit', 'sql': original}
 
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

@@ -4,6 +4,7 @@ Only observations enter the controller. No dataset, database, network, grading
 reference or task-ID lookup is used. The optional checkpoint holds switches only.
 """
 import json
+from functools import lru_cache
 from difflib import SequenceMatcher
 import itertools
 import re
@@ -142,7 +143,9 @@ def column_repairs(sql, missing, schema, fk=False):
 
 
 class QueryMendAgent:
-    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False, fk=False, grouped=False, early=False):
+    def __init__(self, use_hints=True, local_repairs=True, projection_repairs=False, conservative_distinct=False, schema_repairs=False, fk=False, grouped=False, early=False, memo=False, count_repair=False):
+        self.key = lru_cache(maxsize=64)(identity) if memo else identity
+        self.count_repair = count_repair
         self.fk, self.grouped, self.early = fk, grouped, early
         self.schema_repairs = schema_repairs
         self.use_hints = use_hints
@@ -157,21 +160,21 @@ class QueryMendAgent:
             return {'tool': 'check', 'sql': original}
 
         checked = [event for event in history if event['tool'] == 'check']
-        seen = {identity(event['sql']) for event in checked}
+        seen = {self.key(event['sql']) for event in checked}
         hints = next((event['observation'] for event in history
                       if event['tool'] == 'repair_hint'), None)
         if self.use_hints and hints is None and observation['remaining']:
             return {'tool': 'repair_hint'}
 
         suggestions = [sql for sql in (hints or []) if parse_query(sql) is not None]
-        votes = Counter(identity(sql) for sql in suggestions)
+        votes = Counter(self.key(sql) for sql in suggestions)
         candidates = list(dict.fromkeys(suggestions))
         # Stable ordering: consensus first; preserve hint order for ties.
-        candidates.sort(key=lambda sql: -votes[identity(sql)])
+        candidates.sort(key=lambda sql: -votes[self.key(sql)])
         if self.early:
             # A passing top-voted candidate cannot lose to any lower-ranked hint.
             for sql in candidates:
-                match = next((e for e in checked if identity(e['sql']) == identity(sql)), None)
+                match = next((e for e in checked if self.key(e['sql']) == self.key(sql)), None)
                 if match is None:
                     break
                 if match['observation'].get('matches_example'):
@@ -179,7 +182,7 @@ class QueryMendAgent:
                     break
         if observation['remaining']:
             for sql in candidates:
-                if identity(sql) not in seen:
+                if self.key(sql) not in seen:
                     return {'tool': 'check', 'sql': sql}
 
         passed = [event for event in checked if event['observation'].get('matches_example')]
@@ -192,7 +195,7 @@ class QueryMendAgent:
                 if event['sql'] != original and event['sql'] not in candidates:
                     continue
                 for sql in variants(event['sql'], observation.get('ordered', False)):
-                    if identity(sql) not in seen:
+                    if self.key(sql) not in seen:
                         return {'tool': 'check', 'sql': sql}
 
         if not passed and self.projection_repairs and observation['remaining']:
@@ -200,7 +203,7 @@ class QueryMendAgent:
                 if (event['observation'].get('ok') and
                         (event['sql'] == original or event['sql'] in candidates)):
                     for sql in projection_variants(event['sql'], observation['example'], self.grouped):
-                        if identity(sql) not in seen:
+                        if self.key(sql) not in seen:
                             return {'tool': 'check', 'sql': sql}
 
         if self.schema_repairs and not passed and observation['remaining']:
@@ -215,19 +218,42 @@ class QueryMendAgent:
                         return {'tool': 'schema'}
                     break
                 for sql in column_repairs(event['sql'], match[1], schema, self.fk):
-                    if identity(sql) not in seen:
+                    if self.key(sql) not in seen:
                         return {'tool': 'check', 'sql': sql}
+
+        if self.count_repair and not passed and observation['remaining']:
+            question = observation['task']['question']
+            wants_distinct = bool(re.search(r'\b(distinct|unique|different)\b', question, re.I))
+            for event in checked:
+                if not event['observation'].get('ok'):
+                    continue
+                tree = parse_query(event['sql'])
+                if not isinstance(tree, exp.Select):
+                    continue
+                counts = list(tree.find_all(exp.Count))
+                if len(counts) != 1:
+                    continue
+                arg = counts[0].this
+                if wants_distinct and isinstance(arg, exp.Column):
+                    counts[0].set('this', exp.Distinct(expressions=[arg.copy()]))
+                elif not wants_distinct and isinstance(arg, exp.Distinct) and len(arg.expressions) == 1:
+                    counts[0].set('this', arg.expressions[0].copy())
+                else:
+                    continue
+                sql = tree.sql(dialect='sqlite')
+                if self.key(sql) not in seen:
+                    return {'tool': 'check', 'sql': sql}
 
         pool = passed or [event for event in checked if event['observation'].get('ok')]
         if pool:
-            best = max(pool, key=lambda e: (votes[identity(e['sql'])], e['sql'] == original))
+            best = max(pool, key=lambda e: (votes[self.key(e['sql'])], e['sql'] == original))
             if (self.conservative_distinct and passed and best['sql'] != original
                     and any(event['sql'] == original for event in passed)
                     and not re.search(r'\b(distinct|unique|different)\b', observation['task']['question'], re.I)):
                 tree = parse_query(best['sql'])
                 if isinstance(tree, exp.Select) and tree.args.get('distinct'):
                     tree.set('distinct', None)
-                    if tree.sql(dialect='sqlite') == identity(original):
+                    if tree.sql(dialect='sqlite') == self.key(original):
                         return {'tool': 'submit', 'sql': original}
             return {'tool': 'submit', 'sql': best['sql']}
         return {'tool': 'submit', 'sql': original}
@@ -235,7 +261,7 @@ class QueryMendAgent:
 
 def create_agent(checkpoint=None):
     config = {} if checkpoint is None else json.loads(Path(checkpoint).read_text(encoding='utf-8'))
-    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early'}
+    allowed = {'use_hints', 'local_repairs', 'projection_repairs', 'conservative_distinct', 'schema_repairs', 'fk', 'grouped', 'early', 'memo', 'count_repair'}
     if set(config) - allowed or any(type(value) is not bool for value in config.values()):
         raise ValueError('Checkpoint must contain only boolean controller switches')
     return QueryMendAgent(**config)

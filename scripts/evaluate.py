@@ -11,12 +11,27 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'vendor' / 'MP3_SQL_student_package'
 
 
+def _available_variants():
+    names = {'baseline', 'full'}
+    configs_dir = ROOT / 'configs'
+    if configs_dir.is_dir():
+        for path in configs_dir.glob('*.json'):
+            names.add(path.stem)
+    return sorted(names)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--split', choices=['train', 'validation', 'test'], default='validation')
-    parser.add_argument('--variant', choices=['baseline', 'full', 'no-hints', 'no-local-repairs', 'projection', 'selection', 'schema', 'fk', 'grouped', 'early', 'combined', 'memo', 'count', 'casefold', 'jointrim', 'groupkey', 'aggregate', 'boundary', 'toplimit', 'unlimit', 'sortwords', 'textmatch', 'keepjoin', 'jointext', 'frequency', 'rowcount', 'groupdrop', 'setdiff', 'groupunique', 'freqdiff'], default='full')
+    parser.add_argument('--variant', default='full',
+                        help="Variant name ('baseline', 'full', or any configs/<name>.json).")
     parser.add_argument('--workers', type=int, choices=[1, 2, 4], default=4)
     args = parser.parse_args()
+
+    valid = _available_variants()
+    if args.variant not in valid:
+        parser.error(f"Unknown variant {args.variant!r}. Available: {', '.join(valid)}")
+
     env = dict(os.environ, PYTHONUTF8='1', PYTHONPATH=str(PACKAGE))
     out = ROOT / 'outputs' / args.variant
     out.mkdir(parents=True, exist_ok=True)

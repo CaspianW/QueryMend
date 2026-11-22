@@ -4,8 +4,8 @@ on:
     inputs:
       variant:
         type: choice
-        options: [projection, selection, schema, fk, grouped, early, combined, memo, count, casefold, jointrim, groupkey, aggregate, boundary, toplimit, unlimit, sortwords, textmatch, keepjoin, jointext, frequency, rowcount, groupdrop, setdiff, groupunique, freqdiff]
-        default: projection
+        options: [v3, v3_p012, v3_p01, v3_p0, v2, v2_lean, v2_probes, v2_core, freqdiff, jointext, jointrim, memo, grouped, schema, selection, projection, full, baseline, early, fk, combined, count, casefold, groupkey, aggregate, boundary, toplimit, unlimit, sortwords, textmatch, keepjoin, frequency, rowcount, groupdrop, setdiff, groupunique]
+        default: v3
       split:
         type: choice
         options: [validation, test]
@@ -22,6 +22,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python scripts/bootstrap.py && python -m pip install -r requirements.txt
+      - name: Run unit and protocol tests
+        run: PYTHONUTF8=1 PYTHONPATH="$PWD/vendor/MP3_SQL_student_package" python -m unittest discover -s tests -v
       - name: Run official prediction and scoring
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')

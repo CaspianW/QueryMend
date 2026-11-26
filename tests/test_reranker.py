@@ -276,6 +276,128 @@ class RerankerTests(unittest.TestCase):
         self.assertGreater(w["good"], 0.3)
         self.assertLess(w["bad"], -0.3)
 
+    def test_v5_lexical_col_and_unmentioned_literal_features(self):
+        # q_col_lexical_overlap: excludes PK & JOIN ON cols; evaluates remaining non-key columns.
+        ps_schema = [
+            {
+                "name": "Products",
+                "columns": [
+                    {"name": "product_id", "type": "INTEGER", "pk": 1},
+                    {"name": "product_name", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "Product_Suppliers",
+                "columns": [
+                    {"name": "product_id", "type": "INTEGER", "pk": 1},
+                    {"name": "supplier_id", "type": "INTEGER", "pk": 2},
+                    {"name": "total_amount_purchased", "type": "VARCHAR(80)", "pk": 0},
+                    {"name": "total_value_purchased", "type": "DECIMAL(19,4)", "pk": 0},
+                ],
+                "foreign_keys": [
+                    {"from": "product_id", "table": "Products", "to": "product_id"},
+                ],
+            },
+        ]
+        q_ps = "Find suppliers whose average amount purchased is above 50000."
+        f_good_col = reranker.extract_candidate_features(
+            "SELECT ps.supplier_id FROM Product_Suppliers ps JOIN Products p ON ps.product_id = p.product_id "
+            "GROUP BY ps.supplier_id HAVING AVG(ps.total_amount_purchased) > 50000",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["supplier_id"], "rows": [[1]], "row_count": 1},
+            question=q_ps,
+            schema_catalog=ps_schema,
+        )
+        self.assertEqual(f_good_col["q_col_lexical_overlap"], 1.0)
+
+        # has_unmentioned_str_literal: flags >=4-char literals absent from Q (not fooled by 'of'), spares mentioned/camelCase/dates.
+        f_hall = reranker.extract_candidate_features(
+            "SELECT r.ResName FROM Restaurant r WHERE r.ResTypeName = 'Type of Restaurant'",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["ResName"], "rows": [], "row_count": 0},
+            question="What is the score of Subway?",
+        )
+        self.assertEqual(f_hall["has_unmentioned_str_literal"], 1.0)
+
+        f_camel = reranker.extract_candidate_features(
+            "SELECT Title FROM Songs WHERE Type = 'BackVocal' AND Year = '2020-01-01' AND Country = 'USA'",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["Title"], "rows": [], "row_count": 0},
+            question="What are the songs with back vocals?",
+        )
+        self.assertEqual(f_camel["has_unmentioned_str_literal"], 0.0)
+
+        # Backward compatibility: scoring with an older model lacking new keys must work cleanly.
+        model = reranker.load_reranker_model()
+        score = reranker.score_candidate(f_hall, model=model)
+        self.assertIsInstance(score, float)
+
+    def test_v6_features_ast_negation_and_model_load(self):
+        # 1. exact_excol_agg_match distinguishes COUNT(*) from COUNT(DISTINCT col) when excol == ['count(*)']
+        f_star = reranker.extract_candidate_features(
+            "SELECT COUNT(*) FROM Ref_Tbl",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["count(*)"], "rows": [[5]], "row_count": 1},
+            question="How many ref rows?",
+        )
+        f_dist = reranker.extract_candidate_features(
+            "SELECT COUNT(DISTINCT id) FROM Fact_Tbl",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["count(*)"], "rows": [[5]], "row_count": 1},
+            question="How many ref rows?",
+        )
+        self.assertEqual(f_star["exact_excol_agg_match"], 1.0)
+        self.assertEqual(f_dist["exact_excol_agg_match"], 0.0)
+
+        # 2. has_is_not_null_no_cue flags unprompted IS NOT NULL only when Q lacks nullness cue
+        f_inn_nocue = reranker.extract_candidate_features(
+            "SELECT COUNT(*) FROM chips WHERE WiFi IS NOT NULL",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["count(*)"], "rows": [[5]], "row_count": 1},
+            question="How many chips have wifi?",
+        )
+        f_inn_cue = reranker.extract_candidate_features(
+            "SELECT COUNT(*) FROM chips WHERE WiFi IS NOT NULL",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["count(*)"], "rows": [[5]], "row_count": 1},
+            question="How many chips have non-null wifi?",
+        )
+        self.assertEqual(f_inn_nocue["has_is_not_null_no_cue"], 1.0)
+        self.assertEqual(f_inn_cue["has_is_not_null_no_cue"], 0.0)
+
+        # 3. AST negation_setop_aligned handles sqlglot-rendered NOT col IN (...)
+        f_not_in = reranker.extract_candidate_features(
+            "SELECT name FROM Sailors WHERE NOT sid IN (SELECT sid FROM Reserves)",
+            feedback={"ok": True, "matches_example": True},
+            example={"columns": ["name"], "rows": [], "row_count": 0},
+            question="List sailors who have not reserved any boat.",
+        )
+        self.assertEqual(f_not_in["negation_setop_aligned"], 1.0)
+
+        # 4. models/reranker_v6.json loads cleanly with expected feature directions
+        v6_path = ROOT / "models" / "reranker_v6.json"
+        if v6_path.is_file():
+            v6_model = reranker.load_reranker_model(v6_path)
+            self.assertGreater(v6_model["weights"]["exact_excol_agg_match"], 0.0)
+            self.assertLess(v6_model["weights"]["has_is_not_null_no_cue"], 0.0)
+
+    def test_sibling_dir_fallback_for_relative_reranker_path(self):
+        import os
+
+        sub_v6 = ROOT / "submission" / "reranker_v6.json"
+        self.assertTrue(sub_v6.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                loaded = reranker.load_reranker_model("models/reranker_v6.json")
+            finally:
+                os.chdir(old_cwd)
+        self.assertNotEqual(loaded["version"], "fallback-heuristic-v1")
+        self.assertGreater(loaded["weights"]["exact_excol_agg_match"], 0.0)
+        self.assertLess(loaded["weights"]["has_is_not_null_no_cue"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

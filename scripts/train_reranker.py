@@ -493,10 +493,10 @@ def _build_pairs(
                 w = pub_tie_boost if (p_pub and n_pub) else 1.0
                 raw_pairs.append((p["features"], n["features"], w))
                 total_w += w
-        if total_w <= 0.0:
+        if not raw_pairs:
             continue
-        # Normalize each episode so total pair weight sums to 1.0 (or scaled by pub_tie presence).
-        ep_scale = 1.0 / total_w
+        # Normalize each episode by raw pair count so `pub_tie_boost` increases tie weight vs non-tie episodes.
+        ep_scale = 1.0 / float(len(raw_pairs))
         for pf, nf, w in raw_pairs:
             diff = [pf.get(name, 0.0) - nf.get(name, 0.0) for name in feature_names]
             if any(abs(v) > 1e-12 for v in diff):
@@ -751,6 +751,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run 5-fold DB-disjoint CV and print metrics without overwriting --output.",
     )
+    parser.add_argument(
+        "--l2",
+        type=float,
+        default=None,
+        help="Optional fixed L2 regularization strength (default: CV grid search).",
+    )
+    parser.add_argument(
+        "--pub-tie-boost",
+        type=float,
+        default=None,
+        help="Optional fixed pub_tie_boost weight (default: CV grid search).",
+    )
     args = parser.parse_args(argv)
 
     if args.from_v2_traces:
@@ -795,8 +807,10 @@ def main(argv: list[str] | None = None) -> int:
     best_cfg: dict[str, Any] | None = None
     best_key: tuple[float, ...] | None = None
 
-    for l2 in (1.0, 2.0, 3.0, 5.0, 10.0, 30.0):
-        for boost in (1.0, 2.0, 4.0):
+    l2_grid = (float(args.l2),) if args.l2 is not None else (2.0, 5.0, 10.0, 15.0, 20.0)
+    boost_grid = (float(args.pub_tie_boost),) if args.pub_tie_boost is not None else (1.0, 2.0, 4.0)
+    for l2 in l2_grid:
+        for boost in boost_grid:
             oof_models: list[dict[str, Any]] = [{} for _ in range(len(episodes))]
             for f in range(args.folds):
                 tr_eps = [ep for ep, fl in zip(episodes, folds) if fl != f]

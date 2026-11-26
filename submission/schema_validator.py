@@ -333,17 +333,11 @@ class SchemaCatalog:
             return None
         return tbl["columns"].get((col_name or "").casefold())
 
-    def tables_with_column(self, col_name: str) -> list[tuple[str, str]]:
-        return list(self.col_to_tables.get((col_name or "").casefold(), []))
-
     def is_declared_fk(self, t1: str, c1: str, t2: str, c2: str) -> bool:
         return ((t1.casefold(), c1.casefold()), (t2.casefold(), c2.casefold())) in self.declared_fks
 
     def is_implicit_fk(self, t1: str, c1: str, t2: str, c2: str) -> bool:
         return ((t1.casefold(), c1.casefold()), (t2.casefold(), c2.casefold())) in self.implicit_fks
-
-    def is_valid_fk(self, t1: str, c1: str, t2: str, c2: str) -> bool:
-        return self.is_declared_fk(t1, c1, t2, c2) or self.is_implicit_fk(t1, c1, t2, c2)
 
     def neighbors(self, table_name: str, allow_implicit: bool = True) -> list[tuple[str, str, str, bool]]:
         tlow = (table_name or "").casefold()
@@ -1015,18 +1009,6 @@ def _other_side_alias_in_eq(col: exp.Column) -> str | None:
     return None
 
 
-def _is_safe_repair(sql: str, catalog: SchemaCatalog, max_unresolved: int = 0) -> bool:
-    check = validate_sql_against_schema(sql, catalog)
-    if not check["parse_ok"]:
-        return False
-    c = check["counts"]
-    if c["tautology_join"] > 0 or c["type_incompatible_join"] > 0:
-        return False
-    if c["unresolved_table"] + c["unresolved_column"] + c["ambiguous_column"] > max_unresolved:
-        return False
-    return True
-
-
 def disambiguate_ambiguous_column(
     sql: str,
     column_name: str,
@@ -1181,6 +1163,123 @@ def _auto_qualify_existing_unqualified(
             col.set("table", sql_canon.make_identifier(owners[0]))
 
 
+def repair_single_table_from_swap(
+    sql: str,
+    missing_col: str,
+    schema: list[dict[str, Any]] | SchemaCatalog,
+    question: str = "",
+    require_higher_q_overlap: bool = False,
+) -> list[str]:
+    """Swap `FROM T1` -> `FROM T2` on single-table queries failing with `no such column`
+    when every direct column in the query resolves cleanly against `T2`.
+    """
+    catalog = _as_catalog(schema)
+    tree = sql_canon.parse_query(sql)
+    if tree is None or not missing_col:
+        return []
+    raw_missing = missing_col.strip().strip('"`[]')
+    if "." in raw_missing:
+        missing_alias, missing_field = raw_missing.rsplit(".", 1)
+    else:
+        missing_alias, missing_field = "", raw_missing
+    missing_full_low = raw_missing.casefold()
+    missing_field_low = missing_field.casefold()
+    q_tokens = set(_ident_tokens(question))
+
+    selects = list(tree.find_all(exp.Select))
+    target_scope_idx: int | None = None
+    for idx, sel in enumerate(selects):
+        for col in _direct_columns_in_select(sel):
+            if isinstance(col.this, exp.Star):
+                continue
+            full = ".".join(p.name for p in col.parts).casefold()
+            if full == missing_full_low or (
+                not missing_alias and not col.table and col.name.casefold() == missing_field_low
+            ):
+                target_scope_idx = idx
+                break
+        if target_scope_idx is not None:
+            break
+    if target_scope_idx is None:
+        return []
+
+    scope_sel = selects[target_scope_idx]
+    tables_in_scope = _scope_tables(scope_sel)
+    if len(tables_in_scope) != 1 or scope_sel.args.get("joins"):
+        return []
+    t1_name, t1_alias, is_frm = tables_in_scope[0]
+    if not is_frm:
+        return []
+    t1_q_ov = len(set(_ident_tokens(t1_name)) & q_tokens)
+    direct_cols = [c for c in _direct_columns_in_select(scope_sel) if not isinstance(c.this, exp.Star)]
+    t2_cands: list[tuple[int, str]] = []
+    for t_low, t_entry in catalog.tables.items():
+        if t_low == t1_name.casefold():
+            continue
+        if not catalog.has_column(t_entry["name"], missing_field_low):
+            continue
+        if not all(catalog.has_column(t_entry["name"], c.name) for c in direct_cols):
+            continue
+        t2_q_ov = len(set(_ident_tokens(t_entry["name"])) & q_tokens)
+        if require_higher_q_overlap and t2_q_ov <= t1_q_ov:
+            continue
+        t2_cands.append((t2_q_ov, t_entry["name"]))
+    t2_cands.sort(key=lambda x: (-x[0], x[1]))
+
+    results: list[str] = []
+    seen_ids: set[str] = {sql_canon.canonical_identity(sql)}
+    for _ov, t2_name in t2_cands[:3]:
+        changed = tree.copy()
+        sel_c = list(changed.find_all(exp.Select))[target_scope_idx]
+        sel_c.set("from", exp.From(this=exp.Table(this=sql_canon.make_identifier(t2_name))))
+        for col in _direct_columns_in_select(sel_c):
+            if isinstance(col.this, exp.Star):
+                continue
+            if col.table and col.table.casefold() in (t1_alias.casefold(), t1_name.casefold()):
+                col.set("table", sql_canon.make_identifier(t2_name))
+        cand = changed.sql(dialect="sqlite")
+        cid = sql_canon.canonical_identity(cand)
+        if cid in seen_ids:
+            continue
+        chk = validate_sql_against_schema(cand, catalog)
+        if chk["parse_ok"] and not chk["has_hard_error"]:
+            seen_ids.add(cid)
+            results.append(cand)
+    return results
+
+
+def _has_self_table_join_on(sql: str) -> bool:
+    """Return True if any JOIN ... ON compares two columns from the same table alias without any cross-alias EQ."""
+    tree = sql_canon.parse_query(sql)
+    if tree is None:
+        return False
+    for sel in tree.find_all(exp.Select):
+        for j in sel.args.get("joins") or []:
+            on_expr = j.args.get("on")
+            if on_expr is None:
+                continue
+            eqs = [
+                n
+                for n in on_expr.find_all(exp.EQ)
+                if isinstance(n.this, exp.Column) and isinstance(n.expression, exp.Column)
+            ]
+            if not eqs:
+                continue
+            has_cross = False
+            has_self = False
+            for eq_n in eqs:
+                t1 = (eq_n.this.table or "").casefold()
+                t2 = (eq_n.expression.table or "").casefold()
+                if t1 and t2:
+                    if t1 == t2:
+                        has_self = True
+                    else:
+                        has_cross = True
+            if has_self and not has_cross:
+                return True
+    return False
+
+
 def repair_missing_column(
     sql: str,
     missing_col: str,
@@ -1188,6 +1287,8 @@ def repair_missing_column(
     question: str = "",
     allow_fk: bool = True,
     min_similarity: float = 0.72,
+    allow_single_table_swap: bool = False,
+    forbid_self_join_on: bool = False,
 ) -> list[str]:
     """High-precision `no such column` repair: wrong-alias fix, FK-guided table join, and safe fuzzy match.
 
@@ -1243,6 +1344,8 @@ def repair_missing_column(
         c = chk["counts"]
         if c["tautology_join"] > 0 or c["type_incompatible_join"] > 0:
             return
+        if forbid_self_join_on and _has_self_table_join_on(candidate_sql):
+            return
         cand_errors = c["unresolved_table"] + c["unresolved_column"] + c["ambiguous_column"]
         if cand_errors < base_errors:
             seen_ids.add(cid)
@@ -1295,6 +1398,22 @@ def repair_missing_column(
                     if _matches_target(col):
                         col.replace(sql_canon.make_column(cinfo["name"], table=alias))
                 _accept(changed.sql(dialect="sqlite"))
+
+    # Optional v6 Strategy D helper: when single-table FROM T1 fails on `no such column`,
+    # swap FROM T1 -> FROM T2 if every column in the query exists on T2.
+    def _emit_single_table_swaps(require_higher_q_overlap: bool) -> None:
+        if not allow_single_table_swap:
+            return
+        for cand in repair_single_table_from_swap(
+            sql,
+            missing_col,
+            catalog,
+            question=question,
+            require_higher_q_overlap=require_higher_q_overlap,
+        ):
+            _accept(cand)
+
+    _emit_single_table_swaps(require_higher_q_overlap=True)
 
     # Strategy B: FK-guided missing table join (1-hop from any table already in scope).
     if allow_fk:
@@ -1388,6 +1507,7 @@ def repair_missing_column(
                 col.replace(replacement)
         _accept(changed.sql(dialect="sqlite"))
 
+    _emit_single_table_swaps(require_higher_q_overlap=False)
     return results
 
 
@@ -1432,6 +1552,44 @@ def repair_missing_table(
                     referenced_cols.add(col.name.casefold())
 
     if not has_target_table:
+        # Fallback: repair dangling unknown table/alias column qualifiers (e.g. `T3.col`
+        # when only `T1`, `T2` exist in scope and one present table uniquely owns `col`).
+        base_chk_dq = validate_sql_against_schema(sql, catalog)
+        bc_dq = base_chk_dq["counts"]
+        base_err_dq = bc_dq["unresolved_table"] + bc_dq["unresolved_column"] + bc_dq["ambiguous_column"]
+        changed = tree.copy()
+        modified_dq = False
+        for sel in changed.find_all(exp.Select):
+            scope_tbls = _scope_tables(sel)
+            if not scope_tbls:
+                continue
+            for col in _direct_columns_in_select(sel):
+                if isinstance(col.this, exp.Star) or not col.table:
+                    continue
+                if col.table.casefold() != target_low:
+                    continue
+                owners = [
+                    (tname, alias, catalog.get_column(tname, col.name))
+                    for tname, alias, _ in scope_tbls
+                    if catalog.has_column(tname, col.name)
+                ]
+                if len(owners) == 1 and owners[0][2] is not None:
+                    _tname, own_alias, cinfo = owners[0]
+                    col.replace(sql_canon.make_column(cinfo["name"], table=own_alias))
+                    modified_dq = True
+        if not modified_dq:
+            return []
+        cand_sql_dq = changed.sql(dialect="sqlite")
+        cand_chk_dq = validate_sql_against_schema(cand_sql_dq, catalog)
+        cc_dq = cand_chk_dq["counts"]
+        cand_err_dq = cc_dq["unresolved_table"] + cc_dq["unresolved_column"] + cc_dq["ambiguous_column"]
+        if (
+            cand_chk_dq["parse_ok"]
+            and cc_dq["tautology_join"] == 0
+            and cc_dq["type_incompatible_join"] == 0
+            and cand_err_dq < base_err_dq
+        ):
+            return [cand_sql_dq]
         return []
 
     scored_tables: list[tuple[float, str]] = []
@@ -1720,6 +1878,8 @@ def repair_schema_error(
     question: str = "",
     example: dict[str, Any] | None = None,
     allow_fk: bool = True,
+    allow_single_table_swap: bool = False,
+    forbid_self_join_on: bool = False,
 ) -> list[str]:
     """Dispatch SQLite schema error messages to the matching safe schema repair generator."""
     msg = (error_message or "").strip()
@@ -1730,7 +1890,15 @@ def repair_schema_error(
         return disambiguate_ambiguous_column(sql, m.group(1), schema, question=question, example=example)
     m = re.search(r"no such column:\s*([^\s;]+)", msg, re.I)
     if m:
-        return repair_missing_column(sql, m.group(1), schema, question=question, allow_fk=allow_fk)
+        return repair_missing_column(
+            sql,
+            m.group(1),
+            schema,
+            question=question,
+            allow_fk=allow_fk,
+            allow_single_table_swap=allow_single_table_swap,
+            forbid_self_join_on=forbid_self_join_on,
+        )
     m = re.search(r"no such table:\s*([^\s;]+)", msg, re.I)
     if m:
         return repair_missing_table(sql, m.group(1), schema, question=question)

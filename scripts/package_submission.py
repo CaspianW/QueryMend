@@ -227,6 +227,10 @@ def validate_adapter_config(config_path: Path) -> tuple[dict[str, Any], list[str
         errors.append(f"modules_to_save must be null/empty, got {modules_to_save!r}")
     if config.get("use_dora"):
         errors.append("use_dora must be False (LoRA A/B matrices only)")
+    if config.get("lora_bias"):
+        errors.append(
+            f"lora_bias must be False/unset (LoRA A/B matrices only), got {config.get('lora_bias')!r}"
+        )
 
     rank = config.get("r")
     if type(rank) is not int or rank <= 0:
@@ -247,14 +251,10 @@ def validate_adapter_config(config_path: Path) -> tuple[dict[str, Any], list[str
             errors.append(f"Disallowed target_modules in adapter_config.json: {disallowed}")
 
     base_ref = config.get("base_model_name_or_path")
-    if not isinstance(base_ref, str) or not base_ref.strip():
-        errors.append("base_model_name_or_path must be present and reference Qwen/Qwen3-0.6B")
-    else:
-        norm = _normalize_model_token(base_ref)
-        if "qwen3" not in norm or "0.6b" not in norm:
-            errors.append(
-                f"base_model_name_or_path must reference Qwen/Qwen3-0.6B, got {base_ref!r}"
-            )
+    if not isinstance(base_ref, str) or base_ref.strip() != "Qwen/Qwen3-0.6B":
+        errors.append(
+            f"base_model_name_or_path must be exact 'Qwen/Qwen3-0.6B', got {base_ref!r}"
+        )
 
     return config, errors
 
@@ -483,12 +483,13 @@ def _validate_score_json(path: Path, predictions_path: Path | None = None) -> li
         errors.append("score JSON missing numeric correct/accuracy fields")
     if predictions_path is not None and predictions_path.is_file():
         recorded_sha = doc.get("predictions_sha256")
-        if recorded_sha is not None:
-            actual_sha = sha256_file(predictions_path)
-            if recorded_sha != actual_sha:
-                errors.append(
-                    f"score predictions_sha256 ({recorded_sha}) does not match {predictions_path} ({actual_sha})"
-                )
+        actual_sha = sha256_file(predictions_path)
+        if not isinstance(recorded_sha, str) or not recorded_sha.strip():
+            errors.append(f"score JSON missing required predictions_sha256 for {predictions_path}")
+        elif recorded_sha != actual_sha:
+            errors.append(
+                f"score predictions_sha256 ({recorded_sha}) does not match {predictions_path} ({actual_sha})"
+            )
     return errors
 
 
@@ -544,6 +545,14 @@ def collect_source_entries(
                 continue
             add_file(item, rel)
 
+    # Explicit --report override takes precedence over an existing submission/report.pdf.
+    if report_path is not None:
+        rp = Path(report_path)
+        if not rp.is_file():
+            errors.append(f"Specified report file not found: {rp}")
+        else:
+            add_file(rp, f"submission/{rp.name}" if rp.name == "report.pdf" else rp.name)
+
     # Core submission & config dirs: flag any forbidden file inside them as an error!
     walk_tree("submission", scan_for_forbidden=True)
     walk_tree("configs", scan_for_forbidden=True)
@@ -560,14 +569,7 @@ def collect_source_entries(
         if candidate.is_file():
             add_file(candidate, top_file)
 
-    # Optional final deliverables.
-    if report_path is not None:
-        rp = Path(report_path)
-        if not rp.is_file():
-            errors.append(f"Specified report file not found: {rp}")
-        else:
-            add_file(rp, f"submission/{rp.name}" if rp.name == "report.pdf" else rp.name)
-    elif not any(arc.endswith("report.pdf") for _, arc in entries):
+    if report_path is None and not any(arc.endswith("report.pdf") for _, arc in entries):
         msg = "report.pdf not yet included (required for final course submission)"
         (errors if strict_final else warnings).append(msg)
 

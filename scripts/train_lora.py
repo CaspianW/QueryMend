@@ -135,6 +135,8 @@ class TrainConfig:
     seed: int = 42
     local_files_only: bool = False
     eval_every_steps: int = 0  # 0 = end of each epoch
+    max_steps: int | None = None
+    full_train: bool = False
     dry_run: bool = False
 
 
@@ -180,6 +182,10 @@ def validate_training_config(cfg: TrainConfig) -> None:
         raise ValueError("epochs must be an integer >= 1 and learning_rate > 0")
     if cfg.precision not in ("auto", "bf16", "fp16", "fp32"):
         raise ValueError(f"Unsupported precision: {cfg.precision!r}")
+    if type(cfg.eval_every_steps) is not int or cfg.eval_every_steps < 0:
+        raise ValueError(f"eval_every_steps must be an int >= 0, got {cfg.eval_every_steps!r}")
+    if cfg.max_steps is not None and (type(cfg.max_steps) is not int or cfg.max_steps < 1):
+        raise ValueError(f"max_steps must be None or an int >= 1, got {cfg.max_steps!r}")
 
 
 def assert_lora_ab_only_trainable(
@@ -231,25 +237,26 @@ def assert_lora_ab_only_trainable(
 
 def validate_dataset_files(
     train_file: Path,
-    val_file: Path,
+    val_file: Path | None,
     *,
     data_dir: Path | None = None,
     max_seq_len: int = 1536,
+    allow_empty_val: bool = False,
 ) -> dict[str, Any]:
     """Validate SFT train/val JSONL files and assert strict split isolation."""
     train_file = Path(train_file)
-    val_file = Path(val_file)
+    val_path = Path(val_file) if val_file is not None and str(val_file).strip() else None
     if not train_file.is_file():
         raise FileNotFoundError(f"Training dataset not found: {train_file}")
-    if not val_file.is_file():
+    if not allow_empty_val and (val_path is None or not val_path.is_file()):
         raise FileNotFoundError(f"Validation dataset not found: {val_file}")
 
     train_records = read_jsonl(train_file)
-    val_records = read_jsonl(val_file)
+    val_records = read_jsonl(val_path) if (val_path is not None and val_path.is_file()) else []
     if not train_records:
         raise ValueError(f"Empty training dataset: {train_file}")
-    if not val_records:
-        raise ValueError(f"Empty validation dataset: {val_file}")
+    if not allow_empty_val and not val_records:
+        raise ValueError(f"Empty validation dataset: {val_path}")
 
     # Load validation/test IDs & DBs ONLY (never touch *_references.json!).
     forbidden_ids: set[str] = set()
@@ -315,24 +322,29 @@ def validate_dataset_files(
         }
 
     train_info = inspect_split(train_records, "sft_train")
-    val_info = inspect_split(val_records, "sft_val")
+    val_info = inspect_split(val_records, "sft_val") if val_records else None
 
-    db_overlap = sorted(train_info["dbs"] & val_info["dbs"])
-    if db_overlap:
-        raise ValueError(
-            f"sft_train and sft_val share DBs (must be DB-disjoint train subset): {db_overlap}"
-        )
-    id_overlap = sorted(train_info["ids"] & val_info["ids"])
-    if id_overlap:
-        raise ValueError(f"sft_train and sft_val share task_ids: {id_overlap[:5]}")
+    if val_info is not None:
+        db_overlap = sorted(train_info["dbs"] & val_info["dbs"])
+        if db_overlap:
+            raise ValueError(
+                f"sft_train and sft_val share DBs (must be DB-disjoint train subset): {db_overlap}"
+            )
+        id_overlap = sorted(train_info["ids"] & val_info["ids"])
+        if id_overlap:
+            raise ValueError(f"sft_train and sft_val share task_ids: {id_overlap[:5]}")
 
     return {
         "train_file": str(train_file),
-        "val_file": str(val_file),
+        "val_file": str(val_path) if val_path is not None else None,
         "train_sha256": sha256_file(train_file),
-        "val_sha256": sha256_file(val_file),
+        "val_sha256": sha256_file(val_path) if (val_path is not None and val_path.is_file()) else None,
         "sft_train": {k: v for k, v in train_info.items() if k not in ("dbs", "ids")},
-        "sft_val": {k: v for k, v in val_info.items() if k not in ("dbs", "ids")},
+        "sft_val": (
+            {k: v for k, v in val_info.items() if k not in ("dbs", "ids")}
+            if val_info is not None
+            else None
+        ),
         "leakage_checks": {
             "val_test_checked": bool(forbidden_ids),
             "val_test_id_overlap": 0,
@@ -383,7 +395,9 @@ def run_dry_run(cfg: TrainConfig) -> dict[str, Any]:
         cfg.val_file,
         data_dir=cfg.data_dir,
         max_seq_len=cfg.max_seq_len,
+        allow_empty_val=cfg.full_train,
     )
+    has_val = bool(dataset_report.get("sft_val"))
 
     # Self-test the LoRA-only parameter assertion on a synthetic Qwen3 parameter list.
     class _FakeParam:
@@ -434,6 +448,10 @@ def run_dry_run(cfg: TrainConfig) -> dict[str, Any]:
             "epochs": cfg.epochs,
             "steps_per_epoch": steps_per_epoch,
             "total_optimizer_steps": total_opt_steps,
+            "max_steps": cfg.max_steps,
+            "effective_optimizer_steps": (
+                min(total_opt_steps, cfg.max_steps) if cfg.max_steps is not None else total_opt_steps
+            ),
             "warmup_steps": max(1, int(round(total_opt_steps * cfg.warmup_ratio))),
             "max_seq_len": cfg.max_seq_len,
             "precision": cfg.precision,
@@ -476,7 +494,7 @@ def _tokenize_sft_record(
         target_ids = [*target_ids, int(eos_id)]
 
     # Reserve room for full assistant target SQL; trim prompt tail if needed.
-    max_target = min(len(target_ids), max(64, max_seq_len // 4))
+    max_target = min(len(target_ids), max(64, max_seq_len - 256))
     target_ids = target_ids[:max_target]
     max_prompt = max_seq_len - len(target_ids)
     if len(prompt_ids) > max_prompt:
@@ -503,12 +521,15 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
         cfg.val_file,
         data_dir=cfg.data_dir,
         max_seq_len=cfg.max_seq_len,
+        allow_empty_val=cfg.full_train,
     )
+    has_val = bool(dataset_report.get("sft_val"))
 
     # Lazy ML imports (installed on RTX 5060 Ti machine via requirements-model.txt).
     import peft
     from peft import LoraConfig, TaskType, get_peft_model
     import torch
+    import torch.nn.functional as F
     from torch.utils.data import DataLoader, Dataset
     import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
@@ -536,22 +557,31 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
     torch_dtype = dtype_map[resolved_precision]
 
     source_model = cfg.base_model_path or os.environ.get("MP3_BASE_MODEL") or cfg.base_model
-    is_local_path = Path(source_model).exists()
+    is_local_path = (
+        cfg.base_model_path is not None
+        or bool(os.environ.get("MP3_BASE_MODEL"))
+        or source_model != OFFICIAL_BASE_MODEL
+        or Path(source_model).exists()
+    )
     if is_local_path:
-        local_cfg_path = Path(source_model) / "config.json"
-        if local_cfg_path.is_file():
-            local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
-            if (
-                local_cfg.get("model_type") != "qwen3"
-                or local_cfg.get("hidden_size") != 1024
-                or local_cfg.get("num_hidden_layers") != 28
-            ):
-                raise ValueError(
-                    "Local base model config does not match official Qwen/Qwen3-0.6B "
-                    f"(got model_type={local_cfg.get('model_type')!r}, "
-                    f"hidden_size={local_cfg.get('hidden_size')!r}, "
-                    f"num_hidden_layers={local_cfg.get('num_hidden_layers')!r})"
-                )
+        local_dir = Path(source_model)
+        if not local_dir.is_dir():
+            raise FileNotFoundError(f"Local base model directory does not exist: {source_model}")
+        local_cfg_path = local_dir / "config.json"
+        if not local_cfg_path.is_file():
+            raise FileNotFoundError(f"Missing config.json in local base model: {local_cfg_path}")
+        local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+        if (
+            local_cfg.get("model_type") != "qwen3"
+            or local_cfg.get("hidden_size") != 1024
+            or local_cfg.get("num_hidden_layers") != 28
+        ):
+            raise ValueError(
+                "Local base model config does not match official Qwen/Qwen3-0.6B "
+                f"(got model_type={local_cfg.get('model_type')!r}, "
+                f"hidden_size={local_cfg.get('hidden_size')!r}, "
+                f"num_hidden_layers={local_cfg.get('num_hidden_layers')!r})"
+            )
     hf_kwargs: dict[str, Any] = {
         "trust_remote_code": False,
         "local_files_only": bool(cfg.local_files_only or is_local_path),
@@ -572,7 +602,12 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
     base_model.config.use_cache = False
 
     if cfg.gradient_checkpointing:
-        base_model.gradient_checkpointing_enable()
+        try:
+            base_model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        except TypeError:
+            base_model.gradient_checkpointing_enable()
         if hasattr(base_model, "enable_input_require_grads"):
             base_model.enable_input_require_grads()
 
@@ -603,15 +638,19 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
     model.to(device)
 
     train_records = read_jsonl(cfg.train_file)
-    val_records = read_jsonl(cfg.val_file)
+    val_records = read_jsonl(cfg.val_file) if has_val else []
     train_examples = [
         _tokenize_sft_record(tokenizer, rec["messages"], cfg.max_seq_len)
         for rec in train_records
     ]
-    val_examples = [
-        _tokenize_sft_record(tokenizer, rec["messages"], cfg.max_seq_len)
-        for rec in val_records
-    ]
+    val_examples = (
+        [
+            _tokenize_sft_record(tokenizer, rec["messages"], cfg.max_seq_len)
+            for rec in val_records
+        ]
+        if has_val
+        else []
+    )
 
     class _SFTDataset(Dataset):
         def __init__(self, items: list[dict[str, list[int]]]) -> None:
@@ -647,11 +686,15 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
         shuffle=True,
         collate_fn=collate_fn,
     )
-    val_loader = DataLoader(
-        _SFTDataset(val_examples),
-        batch_size=cfg.micro_batch_size,
-        shuffle=False,
-        collate_fn=collate_fn,
+    val_loader = (
+        DataLoader(
+            _SFTDataset(val_examples),
+            batch_size=cfg.micro_batch_size,
+            shuffle=False,
+            collate_fn=collate_fn,
+        )
+        if has_val
+        else None
     )
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -682,6 +725,31 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
     log_path = out_dir / "training_log.jsonl"
     log_path.write_text("", encoding="utf-8")
 
+    def compute_sft_loss(batch: Mapping[str, Any]) -> Any:
+        """Compute exact SFT causal-LM loss without materializing ignored prompt logits."""
+        labels = batch["labels"]
+        valid_mask = labels != -100
+        if bool(valid_mask.any()):
+            first_valid = int(valid_mask.nonzero(as_tuple=True)[1].min().item())
+            if first_valid >= 1:
+                keep_last = int(labels.shape[1] - (first_valid - 1))
+                try:
+                    outputs = model(
+                        input_ids=batch["input_ids"],
+                        attention_mask=batch["attention_mask"],
+                        logits_to_keep=keep_last,
+                    )
+                    shift_logits = outputs.logits[:, :-1, :].contiguous()
+                    shift_labels = labels[:, first_valid:].contiguous()
+                    return F.cross_entropy(
+                        shift_logits.view(-1, shift_logits.size(-1)).float(),
+                        shift_labels.view(-1),
+                        ignore_index=-100,
+                    )
+                except TypeError:
+                    pass
+        return model(**batch).loss
+
     def evaluate_val() -> dict[str, float]:
         model.eval()
         total_loss = 0.0
@@ -697,8 +765,8 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
                     dtype=torch_dtype,
                     enabled=use_autocast,
                 ):
-                    outputs = model(**batch)
-                total_loss += float(outputs.loss.item()) * valid_tokens
+                    batch_loss = compute_sft_loss(batch)
+                total_loss += float(batch_loss.item()) * valid_tokens
                 total_tokens += valid_tokens
         mean_loss = total_loss / max(1, total_tokens)
         return {
@@ -727,9 +795,11 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
 
     best_val_loss = float("inf")
     best_epoch = 0
+    best_step = 0
     best_adapter_check: dict[str, Any] = {}
     history: list[dict[str, Any]] = []
     global_step = 0
+    stopped_at_max_steps = False
 
     for epoch in range(1, cfg.epochs + 1):
         model.train()
@@ -744,14 +814,14 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
                 dtype=torch_dtype,
                 enabled=use_autocast,
             ):
-                outputs = model(**batch)
-                loss = outputs.loss / cfg.grad_accum_steps
+                raw_loss = compute_sft_loss(batch)
+                loss = raw_loss / cfg.grad_accum_steps
 
             if scaler is not None:
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
-            epoch_loss_sum += float(outputs.loss.item())
+            epoch_loss_sum += float(raw_loss.item())
             epoch_batches += 1
 
             is_update = (step_idx % cfg.grad_accum_steps == 0) or (step_idx == len(train_loader))
@@ -768,7 +838,7 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
                 scheduler.step()
                 global_step += 1
 
-                if cfg.eval_every_steps > 0 and global_step % cfg.eval_every_steps == 0:
+                if has_val and cfg.eval_every_steps > 0 and global_step % cfg.eval_every_steps == 0:
                     val_metrics = evaluate_val()
                     entry = {
                         "event": "step_eval",
@@ -777,17 +847,55 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
                         "lr": scheduler.get_last_lr()[0],
                         "train_loss_running": round(epoch_loss_sum / max(1, epoch_batches), 6),
                         **val_metrics,
+                        "elapsed_seconds": round(time.perf_counter() - started, 2),
                     }
                     history.append(entry)
                     with log_path.open("a", encoding="utf-8") as handle:
                         handle.write(json.dumps(entry) + "\n")
+                    print(json.dumps(entry), flush=True)
                     if val_metrics["val_loss"] < best_val_loss:
                         best_val_loss = val_metrics["val_loss"]
                         best_epoch = epoch
+                        best_step = global_step
                         best_adapter_check = save_clean_adapter()
                     model.train()
 
-        val_metrics = evaluate_val()
+                if cfg.max_steps is not None and global_step >= cfg.max_steps:
+                    stopped_at_max_steps = True
+                    if has_val:
+                        already_evaluated = bool(
+                            cfg.eval_every_steps > 0 and global_step % cfg.eval_every_steps == 0
+                        )
+                        if not already_evaluated:
+                            val_metrics = evaluate_val()
+                            entry = {
+                                "event": "max_steps_eval",
+                                "epoch": epoch,
+                                "global_step": global_step,
+                                "lr": scheduler.get_last_lr()[0],
+                                "train_loss_running": round(epoch_loss_sum / max(1, epoch_batches), 6),
+                                **val_metrics,
+                                "elapsed_seconds": round(time.perf_counter() - started, 2),
+                            }
+                            history.append(entry)
+                            with log_path.open("a", encoding="utf-8") as handle:
+                                handle.write(json.dumps(entry) + "\n")
+                            print(json.dumps(entry), flush=True)
+                            if val_metrics["val_loss"] < best_val_loss:
+                                best_val_loss = val_metrics["val_loss"]
+                                best_epoch = epoch
+                                best_step = global_step
+                                best_adapter_check = save_clean_adapter()
+                    else:
+                        best_epoch = epoch
+                        best_step = global_step
+                        best_adapter_check = save_clean_adapter()
+                    break
+
+        if stopped_at_max_steps:
+            break
+
+        val_metrics = evaluate_val() if has_val else {}
         epoch_entry = {
             "event": "epoch_end",
             "epoch": epoch,
@@ -802,9 +910,15 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
             handle.write(json.dumps(epoch_entry) + "\n")
         print(json.dumps(epoch_entry), flush=True)
 
-        if val_metrics["val_loss"] < best_val_loss:
-            best_val_loss = val_metrics["val_loss"]
+        if has_val:
+            if val_metrics["val_loss"] < best_val_loss:
+                best_val_loss = val_metrics["val_loss"]
+                best_epoch = epoch
+                best_step = global_step
+                best_adapter_check = save_clean_adapter()
+        else:
             best_epoch = epoch
+            best_step = global_step
             best_adapter_check = save_clean_adapter()
 
     if not best_adapter_check:
@@ -837,6 +951,7 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
             "grad_accum_steps": cfg.grad_accum_steps,
             "effective_batch_size": cfg.micro_batch_size * cfg.grad_accum_steps,
             "epochs": cfg.epochs,
+            "max_steps": cfg.max_steps,
             "learning_rate": cfg.learning_rate,
             "weight_decay": cfg.weight_decay,
             "warmup_ratio": cfg.warmup_ratio,
@@ -848,8 +963,11 @@ def run_gpu_training(cfg: TrainConfig) -> dict[str, Any]:
         },
         "dataset_provenance": dataset_report,
         "results": {
+            "full_train": bool(cfg.full_train),
+            "stopped_at_max_steps": stopped_at_max_steps,
             "best_epoch": best_epoch,
-            "best_val_loss": best_val_loss,
+            "best_step": best_step,
+            "best_val_loss": best_val_loss if has_val else None,
             "total_optimizer_steps": global_step,
             "elapsed_seconds": round(time.perf_counter() - started, 2),
             "peak_vram_mb": peak_vram_mb,
@@ -916,6 +1034,8 @@ def parse_args(argv: Sequence[str] | None = None) -> TrainConfig:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--eval-every-steps", type=int, default=0)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--full-train", action="store_true")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -950,6 +1070,8 @@ def parse_args(argv: Sequence[str] | None = None) -> TrainConfig:
         seed=args.seed,
         local_files_only=bool(args.local_files_only),
         eval_every_steps=args.eval_every_steps,
+        max_steps=args.max_steps,
+        full_train=bool(args.full_train),
         dry_run=bool(args.dry_run),
     )
 

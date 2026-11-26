@@ -34,6 +34,9 @@ _DISTINCT_CUE_RE = re.compile(r"\b(distinct|unique|different)\b", re.I)
 _NEGATION_CUE_RE = re.compile(
     r"\b(never|not|without|no\s+\w+|neither|none|except|excluding)\b", re.I
 )
+_NULL_CUE_RE = re.compile(
+    r"\b(null|missing|empty|unknown|non-null|none|blank|available|recorded)\b", re.I
+)
 _BOTH_CUE_RE = re.compile(r"\bboth\b.*\band\b", re.I)
 _SUPERLATIVE_CUE_RE = re.compile(
     r"\b(most|least|highest|lowest|oldest|youngest|largest|smallest|"
@@ -60,6 +63,7 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "row_col_perm_match": 0.5,
     "row_order_only_mismatch": 0.5,
     "excol_agg_match": 1.2,
+    "exact_excol_agg_match": 0.0,
     "excol_agg_mismatch": -2.5,
     "excol_distinct_agg_mismatch": -1.5,
     "excol_order_aligned": 1.2,
@@ -84,11 +88,14 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "spurious_distinct_with_join": -0.15,
     "distinct_on_empty_pub": -0.1,
     "q_table_lexical_overlap": 0.6,
+    "q_col_lexical_overlap": 0.0,
     "negation_setop_aligned": 0.5,
     "both_intersect_aligned": 0.5,
     "superlative_limit1_aligned": 0.3,
     "has_like_without_substr_cue": -0.6,
     "has_casefold_lower": 0.25,
+    "has_unmentioned_str_literal": 0.0,
+    "has_is_not_null_no_cue": 0.0,
     "vote_fraction": 1.2,
     "has_hint_consensus": 0.6,
     "is_original": 0.1,
@@ -155,6 +162,7 @@ def _excol_features(
 ) -> dict[str, float]:
     out = {
         "excol_agg_match": 0.0,
+        "exact_excol_agg_match": 0.0,
         "excol_agg_mismatch": 0.0,
         "excol_distinct_agg_mismatch": 0.0,
         "excol_order_aligned": 0.0,
@@ -179,6 +187,15 @@ def _excol_features(
 
     if not proj_sigs:
         return out
+
+    if ex_aggs and len(proj_sigs) == len(ex_specs):
+        if all(
+            sp["agg"] == sg.get("agg")
+            and bool(sp["distinct"]) == bool(sg.get("is_distinct_agg"))
+            and (not sp["is_star"] or sg.get("column") == "*")
+            for sp, sg in zip(ex_specs, proj_sigs)
+        ):
+            out["exact_excol_agg_match"] = 1.0
 
     # Position-by-position alignment score normalized to [0, 1]
     def _pair_aligned(ps: dict[str, Any], cs: dict[str, Any]) -> float:
@@ -414,10 +431,50 @@ def extract_candidate_features(
                 covered += 1
         feats["q_table_lexical_overlap"] = float(covered) / float(len(tables))
 
+    if tree is not None and q_tokens:
+        unique_cols: dict[tuple[str, str], str] = {}
+        for sel in tree.find_all(exp.Select):
+            scope_tables = repairs_v2._scope_tables(sel)
+            select_aliases = {
+                e.alias.casefold()
+                for e in sel.expressions
+                if isinstance(e, exp.Alias) and e.alias
+            }
+            for col in repairs_v2._direct_columns_outside_joins(sel):
+                if isinstance(col.this, exp.Star):
+                    continue
+                if not col.table and col.name.casefold() in select_aliases:
+                    cur = col.parent
+                    in_post = False
+                    while cur is not None and cur is not sel:
+                        if isinstance(cur, (exp.Order, exp.Group, exp.Having)):
+                            in_post = True
+                            break
+                        cur = cur.parent
+                    if in_post:
+                        continue
+                if schema_validator._looks_like_key_col(col.name):
+                    continue
+                owner_tbl = ""
+                if catalog is not None and scope_tables:
+                    resolved = repairs_v2._resolve_select_column_table(col, scope_tables, catalog)
+                    if resolved:
+                        owner_tbl = resolved.casefold()
+                        cinfo = catalog.get_column(resolved, col.name)
+                        if cinfo is not None and cinfo["is_pk"]:
+                            continue
+                key = (owner_tbl or (col.table or "").casefold(), col.name.casefold())
+                unique_cols.setdefault(key, col.name)
+        if unique_cols:
+            col_covered = sum(1 for cname in unique_cols.values() if _ident_tokens(cname) & q_tokens)
+            feats["q_col_lexical_overlap"] = float(col_covered) / float(len(unique_cols))
+
     if _NEGATION_CUE_RE.search(q):
         is_except = ast_feat.get("set_op_kind") == "EXCEPT"
-        has_not_in_or_exists = bool(
-            re.search(r"\bnot\s+(in|exists)\b", sql_lower)
+        has_not_in_or_exists = (
+            any(isinstance(n.this, (exp.In, exp.Exists)) for n in tree.find_all(exp.Not))
+            if tree is not None
+            else bool(re.search(r"\bnot\s+(in|exists)\b", sql_lower))
         )
         if is_except or has_not_in_or_exists:
             feats["negation_setop_aligned"] = 1.0
@@ -449,6 +506,35 @@ def extract_candidate_features(
         has_lower = any(True for _ in tree.find_all(exp.Lower))
         feats["has_casefold_lower"] = 1.0 if has_lower else 0.0
 
+        if q:
+            q_low = q.lower()
+            for lit in tree.find_all(exp.Literal):
+                if not lit.is_string:
+                    continue
+                val = str(lit.this or "").strip()
+                if len(val) < 4 or re.fullmatch(r"[\d:/.\-TZ,\s%]+", val):
+                    continue
+                spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)
+                alpha_toks = [
+                    w
+                    for w in re.findall(r"[a-z]{3,}", spaced.lower())
+                    if w not in {"true", "false", "yes", "no", "null", "none"}
+                ]
+                if not alpha_toks:
+                    continue
+                if all(
+                    tok not in q_low
+                    and _singularize(tok) not in q_tokens
+                    and not (_ident_tokens(tok) & q_tokens)
+                    for tok in alpha_toks
+                ):
+                    feats["has_unmentioned_str_literal"] = 1.0
+                    break
+
+        if not _NULL_CUE_RE.search(q):
+            if any(isinstance(n.this, exp.Is) for n in tree.find_all(exp.Not)):
+                feats["has_is_not_null_no_cue"] = 1.0
+
     # 7. Provenance & consensus
     denom = max(1, int(total_hint_votes))
     votes = max(0, int(canonical_votes))
@@ -466,6 +552,10 @@ def extract_candidate_features(
 def load_reranker_model(path: str | Path | None = None) -> dict[str, Any]:
     """Load JSON reranker weights (no pickle). Defaults to sibling reranker_model.json."""
     target = Path(path) if path is not None else _DEFAULT_MODEL_PATH
+    if path is not None and not target.is_file() and not target.is_absolute() and target.name:
+        sibling = _DEFAULT_MODEL_PATH.parent / target.name
+        if sibling.is_file():
+            target = sibling
     key = str(target.resolve())
     cached = _MODEL_CACHE.get(key)
     if cached is not None:

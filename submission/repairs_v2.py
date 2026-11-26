@@ -558,6 +558,7 @@ def repair_projection_by_example(
     schema: list[dict[str, Any]] | schema_validator.SchemaCatalog | None = None,
     grouped: bool = True,
     feedback: dict[str, Any] | None = None,
+    ordered: bool | None = None,
 ) -> list[str]:
     """`example['columns']`-guided projection repair covering n >= k, n < k, agg wrap/swap, and col substitution."""
     tree = sql_canon.parse_query(sql)
@@ -703,7 +704,7 @@ def repair_projection_by_example(
     if 1 <= k <= n <= 5:
         detected_perm: tuple[int, ...] | None = None
         if feedback is not None and n == k >= 2:
-            diff = classify_feedback_diff(feedback, example, sql=sql)
+            diff = classify_feedback_diff(feedback, example, ordered=ordered, sql=sql)
             detected_perm = diff["detected_permutation"]
 
         # When n > k and schema is available, if example['columns'] names exact schema
@@ -1187,14 +1188,23 @@ def _flatten_observed_values(observed_values: list[Any]) -> list[str]:
     return out
 
 
-def _match_literal_against_observed(lit: str, observed: list[str]) -> list[tuple[str, str]]:
+_BINARY_TRUE_LITERALS = frozenset({"logged_in", "loggedin", "yes", "y", "true", "t"})
+_BINARY_FALSE_LITERALS = frozenset({"logged_out", "loggedout", "no", "n", "false", "f"})
+
+
+def _match_literal_against_observed(
+    lit: str,
+    observed: list[str],
+    allow_binary_map: bool = False,
+) -> list[tuple[str, str]]:
     """Return prioritized [(rewrite_kind, value_or_pattern), ...] for a single string literal.
 
     Priority order (prevents LIKE '%rock%' -> 'Rock And Roll' false positives):
       1. Exact case-insensitive or whitespace-trimmed match -> ("exact", obs) and ("lower", obs)
       2. Formatted delimiter prefix (e.g. '4' vs '4:12', '4:05') -> ("like", '4:%')
          OR unique observed prefix/token/abbreviation match -> ("exact", unique_obs)
-      3. Last resort only: substring match -> ("like", f"%{lit}%")
+      3. Optional binary boolean map ('logged_in'/'yes'/'no' -> '1'/'0') when observed values are binary
+      4. Last resort only: substring match -> ("like", f"%{lit}%")
     """
     if not lit or not observed:
         return []
@@ -1270,6 +1280,17 @@ def _match_literal_against_observed(lit: str, observed: list[str]) -> list[tuple
             matches.append(("exact", stem_hits[0]))
             return matches
 
+    # Priority 2f: Binary flag mapping ('logged_in'/'yes'/'no' -> '1'/'0') when observed values are binary.
+    if allow_binary_map:
+        obs_set = {obs.strip() for obs in observed if obs.strip() != ""}
+        if obs_set and obs_set.issubset({"0", "1"}):
+            if lit_strip_cf in _BINARY_TRUE_LITERALS and ("1" in obs_set or obs_set == {"0", "1"}):
+                matches.append(("exact", "1"))
+                return matches
+            if lit_strip_cf in _BINARY_FALSE_LITERALS and ("0" in obs_set or obs_set == {"0", "1"}):
+                matches.append(("exact", "0"))
+                return matches
+
     # Priority 3 (last resort only): Substring LIKE '%val%' when observed values actually contain `lit`.
     if any(lit_strip_cf in obs.casefold() for obs in observed):
         matches.append(("like", f"%{lit.strip()}%"))
@@ -1283,6 +1304,7 @@ def rewrite_literals_from_probe(
     observed_values: list[Any],
     target_table: str | None = None,
     target_literals: list[str] | None = None,
+    allow_binary_map: bool = False,
 ) -> list[str]:
     """Rewrite string equality/NEQ/IN predicates on `target_col` grounded in observed DB probe values."""
     tree = sql_canon.parse_query(sql)
@@ -1337,7 +1359,9 @@ def rewrite_literals_from_probe(
             lit = _extract_string_literal(orig_node.expression)
             if lit is None:
                 continue
-            rewrites = _match_literal_against_observed(lit, observed)
+            rewrites = _match_literal_against_observed(
+                lit, observed, allow_binary_map=allow_binary_map
+            )
             for kind, val in rewrites:
                 changed = tree.copy()
                 node = _find_matching_nodes(changed)[idx][1]
@@ -1367,7 +1391,9 @@ def rewrite_literals_from_probe(
                 if lit in observed:
                     exact_new.append(lit)
                     continue
-                rw = _match_literal_against_observed(lit, observed)
+                rw = _match_literal_against_observed(
+                    lit, observed, allow_binary_map=allow_binary_map
+                )
                 exact_choice = next((v for k, v in rw if k == "exact"), None)
                 if exact_choice is not None:
                     exact_new.append(exact_choice)
@@ -2017,3 +2043,1921 @@ def repair_count_distinct(sql: str, question: str = "") -> list[str]:
     else:
         return []
     return _dedup_valid(sql, [changed.sql(dialect="sqlite")])
+
+
+# ---------------------------------------------------------------------------
+# 6. v4 AST repair operators (ALL/ANY rewrite + strictly pub_FAIL AST rules)
+# ---------------------------------------------------------------------------
+
+_ANY_NEG_POLARITY_RE = re.compile(
+    r"\b(before|earlier|less|lower|smaller|younger|cheaper|fewer|shorter)\b.*\bany\b",
+    re.I,
+)
+
+
+def repair_all_any_subquery(sql: str, question: str = "") -> list[str]:
+    """Rewrite SQLite-unsupported `> ALL / < ALL / > ANY / < ANY (SELECT ...)` into scalar MIN/MAX subqueries."""
+    tree = sql_canon.parse_query(sql)
+    if tree is None:
+        return []
+
+    def _find_targets(root: exp.Expression) -> list[tuple[exp.Expression, str, list[str]]]:
+        hits: list[tuple[exp.Expression, str, list[str]]] = []
+        for node in root.walk():
+            if not isinstance(node, (exp.GT, exp.GTE, exp.LT, exp.LTE)):
+                continue
+            quant = node.expression
+            if not isinstance(quant, (exp.All, exp.Any)):
+                continue
+            inner = quant.this
+            if isinstance(inner, exp.Subquery):
+                inner = inner.this
+            if not isinstance(inner, exp.Select) or len(inner.expressions) != 1:
+                continue
+            inner_expr = inner.expressions[0].unalias()
+            if isinstance(inner_expr, exp.Star) or (
+                isinstance(inner_expr, exp.Column) and isinstance(inner_expr.this, exp.Star)
+            ):
+                continue
+            is_all = isinstance(quant, exp.All)
+            is_gt = isinstance(node, (exp.GT, exp.GTE))
+            if is_all:
+                aggs = ["max"] if is_gt else ["min"]
+            elif is_gt:
+                aggs = ["min"]
+            elif question and _ANY_NEG_POLARITY_RE.search(question):
+                aggs = ["min", "max"]
+            else:
+                aggs = ["max", "min"]
+            hits.append((node, "all" if is_all else "any", aggs))
+        return hits
+
+    targets = _find_targets(tree)
+    if not targets:
+        return []
+
+    def _rewrite_node(comp_node: exp.Expression, agg_name: str) -> None:
+        quant = comp_node.expression
+        inner = quant.this
+        if isinstance(inner, exp.Subquery):
+            inner = inner.this
+        assert isinstance(inner, exp.Select)
+        inner_copy = inner.copy()
+        inner_expr = inner_copy.expressions[0].unalias()
+        if isinstance(inner_expr, exp.AggFunc) or inner_copy.args.get("having") is not None:
+            desc_flag = agg_name == "max"
+            inner_copy.set(
+                "order",
+                exp.Order(
+                    expressions=[
+                        exp.Ordered(this=inner_expr.copy(), desc=desc_flag, nulls_first=(not desc_flag))
+                    ]
+                ),
+            )
+            inner_copy.set("limit", exp.Limit(expression=exp.Literal.number(1)))
+        else:
+            inner_copy.set("distinct", None)
+            inner_copy.set("group", None)
+            inner_copy.set("order", None)
+            agg_cls = exp.Max if agg_name == "max" else exp.Min
+            inner_copy.set("expressions", [agg_cls(this=inner_expr.copy())])
+        comp_node.set("expression", exp.Subquery(this=inner_copy))
+
+    candidates: list[str] = []
+    # Primary rewrite replacing all ALL/ANY comparisons with top-ranked aggregate.
+    changed_primary = tree.copy()
+    for node, _kind, aggs in _find_targets(changed_primary):
+        _rewrite_node(node, aggs[0])
+    candidates.append(changed_primary.sql(dialect="sqlite"))
+
+    # Optional secondary candidate when `< ANY` has alternative MIN vs MAX interpretation.
+    if any(len(aggs) > 1 for _, _, aggs in targets):
+        changed_alt = tree.copy()
+        for node, _kind, aggs in _find_targets(changed_alt):
+            _rewrite_node(node, aggs[-1])
+        candidates.append(changed_alt.sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates)
+
+
+def repair_having_minmax_to_order_limit1(
+    sql: str,
+    ordered: bool = False,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Rewrite `HAVING COUNT(*) = (SELECT MIN/MAX(...))` -> `ORDER BY COUNT(*) ASC/DESC LIMIT 1` on tied 1-row ordered tasks."""
+    if not ordered:
+        return []
+    if example is not None:
+        ex_rc = example.get("row_count", len(example.get("rows") or []))
+        if ex_rc != 1:
+            return []
+    if feedback is not None:
+        fb_rc = feedback.get("row_count", len(feedback.get("rows") or []))
+        if not feedback.get("ok") or fb_rc <= 1:
+            return []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    if tree.args.get("group") is None:
+        return []
+    having = tree.args.get("having")
+    if not isinstance(having, exp.Having) or not isinstance(having.this, exp.EQ):
+        return []
+
+    eq = having.this
+    cnt_node: exp.Count | None = None
+    sub_node: exp.Select | None = None
+    for side_a, side_b in ((eq.this, eq.expression), (eq.expression, eq.this)):
+        if isinstance(side_a, exp.Count):
+            inner_sel = side_b.this if isinstance(side_b, exp.Subquery) else side_b
+            if isinstance(inner_sel, exp.Select) and len(inner_sel.expressions) == 1:
+                cnt_node = side_a
+                sub_node = inner_sel
+                break
+    if cnt_node is None or sub_node is None:
+        return []
+
+    sub_expr = sub_node.expressions[0].unalias()
+    if isinstance(sub_expr, exp.Min):
+        desc = False
+    elif isinstance(sub_expr, exp.Max):
+        desc = True
+    else:
+        return []
+
+    changed = tree.copy()
+    changed.set("having", None)
+    changed.set(
+        "order",
+        exp.Order(expressions=[exp.Ordered(this=cnt_node.copy(), desc=desc, nulls_first=(not desc))]),
+    )
+    changed.set("limit", exp.Limit(expression=exp.Literal.number(1)))
+    return _dedup_valid(sql, [changed.sql(dialect="sqlite")])
+
+
+def repair_unwrap_spurious_aggregate(
+    sql: str,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Unwrap spurious outer SUM/AVG/MIN/MAX(col) when example['rows'] > 1 and example['columns'] has no aggregate."""
+    if example is not None:
+        ex_cols = list(example.get("columns") or [])
+        ex_rc = example.get("row_count", len(example.get("rows") or []))
+        if ex_rc <= 1:
+            return []
+        if ex_cols and any(parse_example_column_spec(c)["agg"] is not None for c in ex_cols):
+            return []
+    if feedback is not None:
+        fb_rc = feedback.get("row_count", len(feedback.get("rows") or []))
+        if not feedback.get("ok") or fb_rc != 1:
+            return []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    if tree.args.get("group") is not None or tree.args.get("having") is not None:
+        return []
+    if len(tree.expressions) != 1:
+        return []
+
+    proj = tree.expressions[0]
+    unaliased = proj.unalias()
+    if not isinstance(unaliased, (exp.Sum, exp.Avg, exp.Min, exp.Max)):
+        return []
+    inner = unaliased.this
+    while isinstance(inner, exp.Paren):
+        inner = inner.this
+    if not isinstance(inner, exp.Column) or isinstance(inner.this, exp.Star):
+        return []
+
+    changed = tree.copy()
+    changed.set("expressions", [inner.copy()])
+    order = changed.args.get("order")
+    if isinstance(order, exp.Order):
+        for item in order.expressions:
+            if isinstance(item, exp.Ordered) and isinstance(
+                item.this, (exp.Sum, exp.Avg, exp.Min, exp.Max)
+            ):
+                item.set("this", inner.copy())
+    return _dedup_valid(sql, [changed.sql(dialect="sqlite")])
+
+
+def repair_bogus_join_to_union(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Convert bogus 2-table suspicious_non_fk_join projecting a shared column into `UNION`."""
+    catalog = schema_validator.SchemaCatalog(schema)
+    if example is not None:
+        ex_cols = list(example.get("columns") or [])
+        ex_rc = example.get("row_count", len(example.get("rows") or []))
+        if len(ex_cols) != 1:
+            return []
+        if feedback is not None:
+            fb_rc = feedback.get("row_count", len(feedback.get("rows") or []))
+            if not feedback.get("ok") or ex_rc <= fb_rc:
+                return []
+    else:
+        ex_cols = []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    if (
+        tree.args.get("group") is not None
+        or tree.args.get("having") is not None
+        or tree.args.get("order") is not None
+        or tree.args.get("limit") is not None
+    ):
+        return []
+
+    frm = tree.args.get("from") or tree.args.get("from_")
+    joins = list(tree.args.get("joins") or [])
+    if (
+        len(joins) != 1
+        or not isinstance(frm, exp.From)
+        or not isinstance(frm.this, exp.Table)
+        or not isinstance(joins[0].this, exp.Table)
+    ):
+        return []
+
+    t1, a1 = frm.this.name, frm.this.alias_or_name
+    t2, a2 = joins[0].this.name, joins[0].this.alias_or_name
+    if not t1 or not t2 or t1.casefold() == t2.casefold():
+        return []
+
+    sval = schema_validator.validate_sql_against_schema(sql, catalog)
+    c = sval["counts"]
+    if c["suspicious_non_fk_join"] == 0 and c["type_incompatible_join"] == 0:
+        return []
+
+    proj_unaliased = [e.unalias() for e in tree.expressions]
+    if not proj_unaliased or not all(
+        isinstance(p, exp.Column) and not isinstance(p.this, exp.Star) for p in proj_unaliased
+    ):
+        return []
+
+    target_col: str | None = None
+    if len(proj_unaliased) == 2:
+        c1, c2 = proj_unaliased
+        if c1.name.casefold() != c2.name.casefold():
+            return []
+        if not (
+            c1.table
+            and c2.table
+            and {c1.table.casefold(), c2.table.casefold()} == {a1.casefold(), a2.casefold()}
+        ):
+            return []
+        if catalog.has_column(t1, c1.name) and catalog.has_column(t2, c1.name):
+            target_col = c1.name
+    elif len(proj_unaliased) == 1:
+        c1 = proj_unaliased[0]
+        if catalog.has_column(t1, c1.name) and catalog.has_column(t2, c1.name):
+            target_col = c1.name
+
+    if not target_col:
+        return []
+    if ex_cols:
+        spec = parse_example_column_spec(ex_cols[0])
+        if spec["agg"] is not None:
+            return []
+        if spec["inner_norm"] and _norm_alnum(target_col) != spec["inner_norm"]:
+            return []
+
+    t1_preds: list[exp.Expression] = []
+    t2_preds: list[exp.Expression] = []
+    where = tree.args.get("where")
+    if where is not None and where.this is not None:
+        for pred in _split_and_predicates(where.this):
+            cols = [col for col in pred.find_all(exp.Column) if not isinstance(col.this, exp.Star)]
+            if not cols:
+                return []
+            owners: set[str] = set()
+            for col in cols:
+                if col.table:
+                    if col.table.casefold() == a1.casefold():
+                        owners.add("t1")
+                    elif col.table.casefold() == a2.casefold():
+                        owners.add("t2")
+                    else:
+                        return []
+                else:
+                    in_t1 = catalog.has_column(t1, col.name)
+                    in_t2 = catalog.has_column(t2, col.name)
+                    if in_t1 and not in_t2:
+                        owners.add("t1")
+                    elif in_t2 and not in_t1:
+                        owners.add("t2")
+                    else:
+                        return []
+            if owners == {"t1"}:
+                t1_preds.append(pred)
+            elif owners == {"t2"}:
+                t2_preds.append(pred)
+            else:
+                return []
+
+    b1 = exp.select(sql_canon.make_column(target_col, table=a1)).from_(frm.this.copy())
+    b2 = exp.select(sql_canon.make_column(target_col, table=a2)).from_(joins[0].this.copy())
+    if t1_preds:
+        w1 = _combine_and_predicates(t1_preds)
+        if w1 is not None:
+            b1.set("where", exp.Where(this=w1))
+    if t2_preds:
+        w2 = _combine_and_predicates(t2_preds)
+        if w2 is not None:
+            b2.set("where", exp.Where(this=w2))
+
+    union_sql = exp.Union(this=b1, expression=b2, distinct=True).sql(dialect="sqlite")
+    return _dedup_valid(sql, [union_sql])
+
+
+def repair_both_in_to_intersect(sql: str, question: str = "") -> list[str]:
+    """Rewrite `WHERE col IN (v1, v2)` -> `INTERSECT` when question has `both ... and`."""
+    if not question or not re.search(r"\bboth\b.*\band\b", question, re.I):
+        return []
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    if (
+        tree.args.get("group") is not None
+        or tree.args.get("having") is not None
+        or tree.args.get("order") is not None
+        or tree.args.get("limit") is not None
+    ):
+        return []
+    where = tree.args.get("where")
+    if where is None or where.this is None:
+        return []
+
+    preds = _split_and_predicates(where.this)
+    candidates: list[str] = []
+    for idx, pred in enumerate(preds):
+        if not isinstance(pred, exp.In) or pred.args.get("query") is not None:
+            continue
+        vals = list(pred.expressions or [])
+        if len(vals) != 2:
+            continue
+        lhs = pred.this
+        if lhs is None:
+            continue
+
+        b1 = tree.copy()
+        b2 = tree.copy()
+        b1.set("distinct", None)
+        b2.set("distinct", None)
+
+        p1 = [p.copy() for p in preds]
+        p2 = [p.copy() for p in preds]
+        p1[idx] = exp.EQ(this=lhs.copy(), expression=vals[0].copy())
+        p2[idx] = exp.EQ(this=lhs.copy(), expression=vals[1].copy())
+        w1 = _combine_and_predicates(p1)
+        w2 = _combine_and_predicates(p2)
+        if w1 is None or w2 is None:
+            continue
+        b1.set("where", exp.Where(this=w1))
+        b2.set("where", exp.Where(this=w2))
+        candidates.append(exp.Intersect(this=b1, expression=b2, distinct=True).sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates)
+
+
+def repair_same_col_table_swap(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Swap a projected `T1.col` to `T2.col` for another joined table sharing `col` when 0 rows overlap."""
+    catalog = schema_validator.SchemaCatalog(schema)
+    if feedback is not None and example is not None:
+        fb_rows = list(feedback.get("rows") or [])
+        ex_rows = list(example.get("rows") or [])
+        fb_rc = feedback.get("row_count", len(fb_rows))
+        ex_rc = example.get("row_count", len(ex_rows))
+        if not feedback.get("ok") or fb_rc <= 0 or ex_rc <= 0:
+            return []
+        if {_norm_row(r) for r in fb_rows} & {_norm_row(r) for r in ex_rows}:
+            return []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    tables = _scope_tables(tree)
+    if len(tables) < 2:
+        return []
+
+    alias_to_table = {alias.casefold(): (tname, alias) for tname, alias, _ in tables}
+    candidates: list[str] = []
+    for idx, expr in enumerate(tree.expressions):
+        unaliased = expr.unalias()
+        if (
+            not isinstance(unaliased, exp.Column)
+            or not unaliased.table
+            or isinstance(unaliased.this, exp.Star)
+        ):
+            continue
+        cur_entry = alias_to_table.get(unaliased.table.casefold())
+        if cur_entry is None:
+            continue
+        _cur_tname, cur_alias = cur_entry
+        for other_tname, other_alias, _ in tables:
+            if other_alias.casefold() == cur_alias.casefold():
+                continue
+            if catalog.has_column(other_tname, unaliased.name):
+                changed = tree.copy()
+                new_col = sql_canon.make_column(unaliased.name, table=other_alias)
+                new_exprs = list(changed.expressions)
+                if isinstance(new_exprs[idx], exp.Alias) and new_exprs[idx].alias:
+                    new_exprs[idx].set("this", new_col)
+                else:
+                    new_exprs[idx] = new_col
+                changed.set("expressions", new_exprs)
+                candidates.append(changed.sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates)
+
+
+def repair_duplicate_groupby_to_pk(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Switch `GROUP BY non_pk` -> `GROUP BY PK` when `example['rows']` exhibits duplicate grouped keys."""
+    if example is None:
+        return []
+    ex_rows = list(example.get("rows") or [])
+    ex_cols = list(example.get("columns") or [])
+    ex_rc = example.get("row_count", len(ex_rows))
+    if ex_rc < 2 or len(ex_rows) < 2 or not ex_cols:
+        return []
+    if feedback is not None:
+        fb_rc = feedback.get("row_count", len(feedback.get("rows") or []))
+        if not feedback.get("ok") or fb_rc >= ex_rc:
+            return []
+
+    specs = [parse_example_column_spec(c) for c in ex_cols]
+    non_agg_indices = [i for i, sp in enumerate(specs) if sp["agg"] is None]
+    if not non_agg_indices or len(non_agg_indices) >= len(specs):
+        return []
+    key_tuples = [
+        tuple(_norm_cell(r[i]) for i in non_agg_indices if i < len(r)) for r in ex_rows
+    ]
+    if len(set(key_tuples)) >= len(key_tuples):
+        return []
+
+    catalog = schema_validator.SchemaCatalog(schema)
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    group = tree.args.get("group")
+    if not isinstance(group, exp.Group) or not group.expressions:
+        return []
+
+    tables = _scope_tables(tree)
+    candidates: list[str] = []
+    for idx, g_expr in enumerate(group.expressions):
+        if not isinstance(g_expr, exp.Column) or isinstance(g_expr.this, exp.Star):
+            continue
+        tname, cname = _resolve_table_for_column(tree, g_expr, catalog)
+        if not tname:
+            continue
+        tbl = catalog.get_table(tname)
+        if tbl is None or len(tbl["primary_keys"]) != 1:
+            continue
+        pk = tbl["primary_keys"][0]
+        if cname.casefold() == pk.casefold():
+            continue
+        alias_to_use = g_expr.table or None
+        if alias_to_use is None and len(tables) >= 2:
+            alias_to_use = next(
+                (al for tn, al, _ in tables if tn.casefold() == tname.casefold()),
+                None,
+            )
+        changed = tree.copy()
+        grp_copy = changed.args["group"]
+        grp_copy.expressions[idx] = sql_canon.make_column(pk, table=alias_to_use)
+        candidates.append(changed.sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates)
+
+
+def repair_missing_groupby_on_agg_col(
+    sql: str,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Add GROUP BY over bare non-agg columns when agg+column SELECT collapses fb_rc==1 vs ex_rc>1."""
+    if feedback is None or example is None or not feedback.get("ok"):
+        return []
+    fb_rc = feedback.get("row_count", len(feedback.get("rows") or []))
+    ex_rc = example.get("row_count", len(example.get("rows") or []))
+    if fb_rc != 1 or ex_rc <= 1:
+        return []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select) or tree.args.get("group") is not None:
+        return []
+
+    has_agg = any(e.find(exp.AggFunc) is not None for e in tree.expressions)
+    if not has_agg:
+        return []
+
+    bare_cols: list[exp.Column] = []
+    seen_col_keys: set[str] = set()
+    for expr in tree.expressions:
+        inner = expr.unalias() if hasattr(expr, "unalias") else expr
+        if isinstance(inner, exp.Column) and not isinstance(inner.this, exp.Star):
+            col_key = inner.sql(dialect="sqlite").casefold()
+            if col_key not in seen_col_keys:
+                seen_col_keys.add(col_key)
+                bare_cols.append(inner.copy())
+
+    if not bare_cols:
+        return []
+
+    changed = tree.copy().group_by(*bare_cols)
+    return _dedup_valid(sql, [changed.sql(dialect="sqlite")])
+
+
+# ---------------------------------------------------------------------------
+# 5. v5 repair operators (strictly generalizable lexical/FK/hallucination fixes)
+# ---------------------------------------------------------------------------
+
+_BOOL_STOP_WORDS = frozenset({"true", "false", "yes", "no", "null", "none"})
+_ALPHA_COL_BONUSES = frozenset(
+    {"name", "title", "details", "detail", "label", "description", "address", "text", "city", "country"}
+)
+
+
+def _lex_token_set(text: str) -> set[str]:
+    """Tokenize identifier or question text with camelCase splitting and plural normalization."""
+    out: set[str] = set()
+    for tok in schema_validator._ident_tokens(text or ""):
+        if len(tok) <= 1:
+            continue
+        out.add(tok)
+        if len(tok) > 5 and tok.endswith(("sses", "ches", "shes")):
+            out.add(tok[:-2])
+        elif len(tok) > 4 and tok.endswith("xes"):
+            out.add(tok[:-2])
+        else:
+            out.add(schema_validator._singularize(tok))
+    return out
+
+
+def _resolve_select_column_table(
+    col: exp.Column,
+    tables: list[tuple[str, str, bool]],
+    catalog: schema_validator.SchemaCatalog,
+) -> str | None:
+    """Resolve `col` to a unique table name in `tables`, or None if ambiguous/unresolved."""
+    if col.table:
+        tlow = col.table.casefold()
+        for tname, alias, _is_from in tables:
+            if alias.casefold() == tlow:
+                return tname
+        return None
+    owners = [tname for tname, _alias, _is_from in tables if catalog.has_column(tname, col.name)]
+    return owners[0] if len(owners) == 1 else None
+
+
+def _is_numeric_column_context(col: exp.Column, stop_at: exp.Select) -> bool:
+    """Return True when `col` sits inside a numeric cast, numeric aggregate, or inequality."""
+    cur = col.parent
+    depth = 0
+    while cur is not None and cur is not stop_at and depth < 4:
+        if isinstance(cur, (exp.Avg, exp.Sum)):
+            return True
+        if isinstance(cur, exp.Cast):
+            to_type = str(cur.args.get("to") or "").upper()
+            if any(k in to_type for k in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC")):
+                return True
+        if isinstance(cur, (exp.GT, exp.GTE, exp.LT, exp.LTE)):
+            other = cur.expression if cur.this is col else cur.this
+            if isinstance(other, exp.Literal) and not other.is_string:
+                return True
+        cur = cur.parent
+        depth += 1
+    return False
+
+
+def _column_clause_allowed(col: exp.Column, select: exp.Select) -> bool:
+    """Return True when `col` sits inside SELECT, WHERE, HAVING, ORDER BY, or an AggFunc."""
+    if col.find_ancestor(exp.AggFunc) is not None:
+        return True
+    cur = col.parent
+    while cur is not None and cur is not select:
+        if isinstance(cur, (exp.Where, exp.Having, exp.Order)):
+            return True
+        if isinstance(cur, exp.Group):
+            return False
+        cur = cur.parent
+    # Top-level column directly under Select (projection) vs elsewhere.
+    parent = col.parent
+    while isinstance(parent, exp.Alias):
+        parent = parent.parent
+    return parent is select or any(
+        col is expr or col in expr.find_all(exp.Column) for expr in select.expressions
+    )
+
+
+def repair_lexical_column_substitution(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+    question: str = "",
+    limit: int = 2,
+) -> list[str]:
+    """Swap a non-PK column in SELECT/WHERE/HAVING/AggFunc with a same-table sibling having
+    strictly higher question lexical token overlap and compatible numeric/text affinity.
+    """
+    if not question:
+        return []
+    tree = sql_canon.parse_query(sql)
+    if tree is None:
+        return []
+    q_tokens = _lex_token_set(question)
+    if not q_tokens:
+        return []
+    catalog = schema_validator._as_catalog(schema)
+
+    ranked_swaps: list[tuple[tuple[int, int, float, int, int], int, str, str, str]] = []
+    for sel_idx, sel in enumerate(tree.find_all(exp.Select)):
+        tables = _scope_tables(sel)
+        if not tables:
+            continue
+        select_aliases = {
+            e.alias.casefold() for e in sel.expressions if isinstance(e, exp.Alias) and e.alias
+        }
+        direct_cols = _direct_columns_outside_joins(sel)
+        referenced_cols: set[tuple[str, str]] = set()
+        grouped_cols: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for col in direct_cols:
+            if isinstance(col.this, exp.Star):
+                continue
+            if not col.table and col.name.casefold() in select_aliases:
+                cur = col.parent
+                in_post = False
+                while cur is not None and cur is not sel:
+                    if isinstance(cur, (exp.Order, exp.Group, exp.Having)):
+                        in_post = True
+                        break
+                    cur = cur.parent
+                if in_post:
+                    continue
+            tname = _resolve_select_column_table(col, tables, catalog)
+            if not tname:
+                continue
+            referenced_cols.add((tname.casefold(), col.name.casefold()))
+            if not _column_clause_allowed(col, sel):
+                continue
+            cinfo = catalog.get_column(tname, col.name)
+            if cinfo is None or cinfo["is_pk"] or schema_validator._looks_like_key_col(col.name):
+                continue
+            key = (tname.casefold(), col.name.casefold())
+            entry = grouped_cols.setdefault(
+                key,
+                {"tname": tname, "cname": col.name, "cinfo": cinfo, "in_num": False},
+            )
+            if _is_numeric_column_context(col, sel):
+                entry["in_num"] = True
+
+        for (tlow, clow), entry in grouped_cols.items():
+            tname = entry["tname"]
+            cinfo = entry["cinfo"]
+            tbl = catalog.get_table(tname)
+            if tbl is None:
+                continue
+            fam_a = cinfo["type_family"]
+            if fam_a == "BLOB":
+                continue
+            cur_toks = _lex_token_set(entry["cname"])
+            cur_ov = len(cur_toks & q_tokens)
+
+            for pos, sib_name in enumerate(tbl["column_order"]):
+                sib_low = sib_name.casefold()
+                if sib_low == clow or (tlow, sib_low) in referenced_cols:
+                    continue
+                sib_info = catalog.get_column(tname, sib_name)
+                if sib_info is None or sib_info["is_pk"] or schema_validator._looks_like_key_col(sib_name):
+                    continue
+                fam_b = sib_info["type_family"]
+                if fam_b == "BLOB":
+                    continue
+                if "DATETIME" in (fam_a, fam_b) and fam_a != fam_b and "UNKNOWN" not in (fam_a, fam_b):
+                    continue
+                if not schema_validator.are_types_compatible(fam_a, fam_b):
+                    if not (
+                        entry["in_num"]
+                        and {fam_a, fam_b} <= {"INTEGER", "REAL", "TEXT", "UNKNOWN", "OTHER"}
+                    ):
+                        continue
+                sib_toks = _lex_token_set(sib_name)
+                sib_ov = len(sib_toks & q_tokens)
+                if sib_ov <= cur_ov:
+                    continue
+                gain = sib_ov - cur_ov
+                shared_col = len(sib_toks & cur_toks)
+                ratio = float(sib_ov) / float(max(1, len(sib_toks)))
+                score = (gain, shared_col, ratio, int(fam_a == fam_b), -pos)
+                ranked_swaps.append((score, sel_idx, tlow, clow, sib_name))
+
+    ranked_swaps.sort(key=lambda item: item[0], reverse=True)
+    candidates: list[str] = []
+    for _score, sel_idx, tlow, clow, sib_name in ranked_swaps:
+        changed = tree.copy()
+        sel_c = list(changed.find_all(exp.Select))[sel_idx]
+        tables_c = _scope_tables(sel_c)
+        modified = False
+        for col in _direct_columns_outside_joins(sel_c):
+            if isinstance(col.this, exp.Star) or col.name.casefold() != clow:
+                continue
+            owner = _resolve_select_column_table(col, tables_c, catalog)
+            if owner and owner.casefold() == tlow:
+                col.set("this", sql_canon.make_identifier(sib_name))
+                modified = True
+        if not modified:
+            continue
+        cand_sql = changed.sql(dialect="sqlite")
+        chk = schema_validator.validate_sql_against_schema(cand_sql, catalog)
+        if chk["parse_ok"] and not chk["has_hard_error"]:
+            candidates.append(cand_sql)
+        if len(candidates) >= limit * 2:
+            break
+
+    return _dedup_valid(sql, candidates, limit=limit)
+
+
+def repair_alpha_order_fk(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+    question: str = "",
+    ordered: bool = False,
+    allow_without_alpha_cue: bool = False,
+    limit: int = 2,
+) -> list[str]:
+    """When alphabetically ordering by an *_id / PK / FK column, follow the FK to the
+    referenced table and sort by its descriptive text/name/details column instead.
+    """
+    has_alpha = bool(re.search(r"\b(alphabetical|lexicographical|alphabetically)\b", question or "", re.I))
+    if not (has_alpha or (allow_without_alpha_cue and ordered)):
+        return []
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    order = tree.args.get("order")
+    if order is None or not order.expressions:
+        return []
+
+    catalog = schema_validator._as_catalog(schema)
+    tables = _scope_tables(tree)
+    if not tables:
+        return []
+    q_tokens = _lex_token_set(question)
+    table_to_aliases: dict[str, list[str]] = {}
+    for tname, alias, _is_from in tables:
+        table_to_aliases.setdefault(tname.casefold(), []).append(alias)
+
+    candidates: list[str] = []
+    for item_idx, item in enumerate(order.expressions):
+        inner = item.this
+        if not isinstance(inner, exp.Column) or isinstance(inner.this, exp.Star):
+            continue
+        low = inner.name.casefold()
+        if not (low == "id" or low.endswith("_id") or schema_validator._looks_like_key_col(inner.name)):
+            continue
+        src_tname = _resolve_select_column_table(inner, tables, catalog)
+        if not src_tname:
+            continue
+        src_cinfo = catalog.get_column(src_tname, inner.name)
+        if src_cinfo is None:
+            continue
+        if src_cinfo["type_family"] not in ("INTEGER", "REAL", "UNKNOWN", "OTHER") and not (
+            low == "id" or low.endswith("_id")
+        ):
+            continue
+        src_alias = (
+            inner.table
+            if inner.table
+            else next(al for tn, al, _ in tables if tn.casefold() == src_tname.casefold())
+        )
+
+        # Follow FK edge(s) where src.col points to dst's PK.
+        fk_edges = [
+            (dst_tname, fc, tc, is_decl)
+            for dst_tname, fc, tc, is_decl in catalog.neighbors(src_tname, allow_implicit=True)
+            if fc.casefold() == low
+            and dst_tname.casefold() != src_tname.casefold()
+            and (catalog.get_column(dst_tname, tc) or {}).get("is_pk")
+        ]
+        if not fk_edges:
+            continue
+        fk_edges.sort(
+            key=lambda e: (
+                int(e[3]),
+                len(_lex_token_set(e[0]) & q_tokens),
+                int(e[0].casefold() in table_to_aliases),
+            ),
+            reverse=True,
+        )
+
+        for dst_tname, fc, tc, _is_decl in fk_edges[:2]:
+            dst_tbl = catalog.get_table(dst_tname)
+            if dst_tbl is None:
+                continue
+            text_cols: list[tuple[tuple[int, int, int], str]] = []
+            for pos, cname in enumerate(dst_tbl["column_order"]):
+                cinfo = dst_tbl["columns"][cname.casefold()]
+                if cinfo["is_pk"] or schema_validator._looks_like_key_col(cname):
+                    continue
+                if cinfo["type_family"] not in ("TEXT", "UNKNOWN"):
+                    continue
+                ctoks = _lex_token_set(cname)
+                sc = (
+                    len(ctoks & q_tokens),
+                    len(ctoks & _ALPHA_COL_BONUSES),
+                    -pos,
+                )
+                text_cols.append((sc, cname))
+            text_cols.sort(key=lambda x: x[0], reverse=True)
+            if not text_cols:
+                continue
+
+            for _sc, text_col in text_cols[:2]:
+                changed = tree.copy()
+                prior_aliases = table_to_aliases.get(dst_tname.casefold())
+                if prior_aliases:
+                    dst_alias = prior_aliases[0]
+                else:
+                    schema_validator._auto_qualify_existing_unqualified(changed, dst_tname, catalog)
+                    existing_aliases = {al.casefold() for _tn, al, _f in _scope_tables(changed)}
+                    dst_alias = dst_tname
+                    if dst_alias.casefold() in existing_aliases:
+                        k = 1
+                        while f"_j{k}" in existing_aliases:
+                            k += 1
+                        dst_alias = f"_j{k}"
+                    tbl_node = exp.Table(this=sql_canon.make_identifier(dst_tname))
+                    if dst_alias != dst_tname:
+                        tbl_node.set("alias", exp.TableAlias(this=sql_canon.make_identifier(dst_alias)))
+                    on_eq = sql_canon.make_column(fc, table=src_alias).eq(
+                        sql_canon.make_column(tc, table=dst_alias)
+                    )
+                    joins_c = list(changed.args.get("joins") or [])
+                    joins_c.append(exp.Join(this=tbl_node, on=on_eq))
+                    changed.set("joins", joins_c)
+
+                ord_item = changed.args["order"].expressions[item_idx]
+                ord_item.set("this", sql_canon.make_column(text_col, table=dst_alias))
+                cand_sql = changed.sql(dialect="sqlite")
+                chk = schema_validator.validate_sql_against_schema(cand_sql, catalog)
+                if chk["parse_ok"] and not chk["has_hard_error"] and not chk["has_join_defect"]:
+                    candidates.append(cand_sql)
+
+    return _dedup_valid(sql, candidates, limit=limit)
+
+
+def _is_unmentioned_eq_literal(pred: exp.Expression, question: str) -> bool:
+    """Return True if `pred` is `col = 'Literal'` (incl. LOWER()) whose >=3-char alpha words
+    (ignoring booleans/dates) do not appear anywhere in `question`.
+    """
+    node = pred
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Not) or not isinstance(node, exp.EQ):
+        return False
+
+    lit_val: str | None = None
+    for lhs, rhs in ((node.this, node.expression), (node.expression, node.this)):
+        col = lhs.this if isinstance(lhs, exp.Lower) else lhs
+        lit = rhs.this if isinstance(rhs, exp.Lower) else rhs
+        if isinstance(col, exp.Column) and isinstance(lit, exp.Literal) and lit.is_string:
+            lit_val = str(lit.this or "")
+            break
+    if lit_val is None:
+        return False
+
+    stripped = lit_val.strip()
+    if not stripped or re.fullmatch(r"[\d:/.\-TZ,\s%]+", stripped):
+        return False
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stripped)
+    alpha_toks = [w for w in re.findall(r"[a-z]{3,}", spaced.lower()) if w not in _BOOL_STOP_WORDS]
+    if not alpha_toks:
+        return False
+
+    q_low = (question or "").lower()
+    q_tokens = _lex_token_set(question)
+    for tok in alpha_toks:
+        if tok in q_low or schema_validator._singularize(tok) in q_tokens or (_lex_token_set(tok) & q_tokens):
+            return False
+    return True
+
+
+_UNMENTIONED_BOOL_COL_STOP = frozenset({"if", "the", "and", "for", "is", "are", "has", "was", "not"})
+
+
+def _is_unmentioned_eq_bool(pred: exp.Expression, question: str) -> bool:
+    """Return True if `pred` is `col = TRUE/FALSE` where a >=3-char col token is absent from `question`."""
+    node = pred
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Not) or not isinstance(node, exp.EQ):
+        return False
+    col_node: exp.Column | None = None
+    for lhs, rhs in ((node.this, node.expression), (node.expression, node.this)):
+        if isinstance(lhs, exp.Column) and isinstance(rhs, exp.Boolean):
+            col_node = lhs
+            break
+    if col_node is None:
+        return False
+    q_low = (question or "").lower()
+    ctoks = [
+        w
+        for w in re.findall(r"[a-z]{3,}", (col_node.name or "").lower())
+        if w not in _UNMENTIONED_BOOL_COL_STOP
+    ]
+    return bool(ctoks and any(tok not in q_low for tok in ctoks))
+
+
+def _pred_eq_string_col_and_lit(pred: exp.Expression) -> tuple[exp.Column, str] | None:
+    """Return `(col, lit_str)` when `pred` is `col = 'Lit'` (incl. LOWER()), else None."""
+    node = pred
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Not) or not isinstance(node, exp.EQ):
+        return None
+    for lhs, rhs in ((node.this, node.expression), (node.expression, node.this)):
+        col = lhs.this if isinstance(lhs, exp.Lower) else lhs
+        lit = rhs.this if isinstance(rhs, exp.Lower) else rhs
+        if isinstance(col, exp.Column) and isinstance(lit, exp.Literal) and lit.is_string:
+            return (col, str(lit.this or ""))
+    return None
+
+
+def repair_hallucinated_filter(
+    sql: str,
+    question: str = "",
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog | None = None,
+    limit: int = 2,
+    include_unmentioned_bool: bool = False,
+    drop_contaminated_alias_preds: bool = False,
+    jointrim_hops: int = 1,
+) -> list[str]:
+    """Strip conjunctive `WHERE col = 'Literal'` (and optionally unmentioned `col = TRUE/FALSE`)
+    predicates absent from `question`, trimming resulting unused JOINs via iterative `repair_jointrim`.
+    """
+    if not question:
+        return []
+    tree = sql_canon.parse_query(sql)
+    if tree is None:
+        return []
+    catalog = schema_validator._as_catalog(schema) if schema is not None else None
+    hops = max(1, int(jointrim_hops))
+
+    candidates: list[str] = []
+    for sel_idx, sel in enumerate(tree.find_all(exp.Select)):
+        where = sel.args.get("where")
+        if where is None or where.this is None:
+            continue
+        preds = _split_and_predicates(where.this)
+        bad_indices: list[int] = []
+        contaminated_aliases: set[str] = set()
+        for i, p in enumerate(preds):
+            is_bad = _is_unmentioned_eq_literal(p, question) or (
+                include_unmentioned_bool and _is_unmentioned_eq_bool(p, question)
+            )
+            if is_bad:
+                bad_indices.append(i)
+                for col in p.find_all(exp.Column):
+                    if col.table:
+                        contaminated_aliases.add(col.table.casefold())
+        if not bad_indices:
+            continue
+
+        drop_groups: list[set[int]] = []
+        if drop_contaminated_alias_preds and contaminated_aliases:
+            # Also drop companion string-literal EQ filters on an already-contaminated alias.
+            extra_bad = set(bad_indices)
+            for i, p in enumerate(preds):
+                if i in extra_bad:
+                    continue
+                pair = _pred_eq_string_col_and_lit(p)
+                if pair is not None and pair[0].table and pair[0].table.casefold() in contaminated_aliases:
+                    extra_bad.add(i)
+            if len(extra_bad) > len(bad_indices):
+                drop_groups.append(extra_bad)
+        if len(bad_indices) >= 2:
+            drop_groups.append(set(bad_indices))
+        for idx in bad_indices:
+            drop_groups.append({idx})
+
+        for drop_set in drop_groups:
+            kept = [p.copy() for i, p in enumerate(preds) if i not in drop_set]
+            changed = tree.copy()
+            sel_c = list(changed.find_all(exp.Select))[sel_idx]
+            combined = _combine_and_predicates(kept) if kept else None
+            sel_c.set("where", exp.Where(this=combined) if combined is not None else None)
+            stripped_sql = changed.sql(dialect="sqlite")
+            trimmed: list[str] = []
+            cur_frontier = [stripped_sql]
+            for _ in range(hops):
+                nxt_frontier: list[str] = []
+                for cur_s in cur_frontier:
+                    nxt_frontier.extend(repair_jointrim(cur_s, schema=catalog))
+                if not nxt_frontier:
+                    break
+                trimmed = nxt_frontier
+                cur_frontier = nxt_frontier
+            for cand in [*trimmed, stripped_sql]:
+                if catalog is not None:
+                    chk = schema_validator.validate_sql_against_schema(cand, catalog)
+                    if not chk["parse_ok"] or chk["has_hard_error"]:
+                        continue
+                candidates.append(cand)
+
+    return _dedup_valid(sql, candidates, limit=limit)
+
+
+_GROUPBY_DISPLAY_NAME_RE = re.compile(r"^(?:name|title|.*_name|.*_title)$", re.I)
+
+
+def repair_groupby_name_to_pk(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+) -> list[str]:
+    """Refine `GROUP BY joined_entity.name/title` -> `GROUP BY joined_entity.PK` when PK participates in a JOIN ON."""
+    if schema is None:
+        return []
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    joins = list(tree.args.get("joins") or [])
+    grp = tree.args.get("group")
+    if not joins or grp is None or len(grp.expressions) != 1:
+        return []
+    gcol = grp.expressions[0]
+    if not isinstance(gcol, exp.Column) or isinstance(gcol.this, exp.Star):
+        return []
+    if not _GROUPBY_DISPLAY_NAME_RE.match(gcol.name or ""):
+        return []
+
+    catalog = schema_validator._as_catalog(schema)
+    scope_tbls = schema_validator._scope_tables(tree)
+    owner: tuple[str, str] | None = None
+    if gcol.table:
+        g_tref = gcol.table.casefold()
+        for tn, al, _ in scope_tbls:
+            if al.casefold() == g_tref and catalog.has_column(tn, gcol.name):
+                owner = (tn, al)
+                break
+    else:
+        owners = [(tn, al) for tn, al, _ in scope_tbls if catalog.has_column(tn, gcol.name)]
+        if len(owners) == 1:
+            owner = owners[0]
+    if owner is None:
+        return []
+
+    tname, alias = owner
+    tinfo = catalog.get_table(tname)
+    if tinfo is None:
+        return []
+    pks = [c["name"] for c in tinfo["columns"].values() if c.get("pk")]
+    if len(pks) != 1:
+        return []
+    pk = pks[0]
+    if pk.casefold() == gcol.name.casefold():
+        return []
+
+    on_cols: list[tuple[str, str]] = []
+    for j in joins:
+        on_expr = j.args.get("on")
+        if on_expr is not None:
+            for col in on_expr.find_all(exp.Column):
+                on_cols.append((col.table.casefold() if col.table else "", col.name.casefold()))
+    alias_low = alias.casefold()
+    pk_low = pk.casefold()
+    if not any(cname == pk_low and (tref == alias_low or tref == "") for tref, cname in on_cols):
+        return []
+
+    changed = tree.copy()
+    changed.args["group"].expressions[0].replace(sql_canon.make_column(pk, table=alias))
+    cand = changed.sql(dialect="sqlite")
+    chk = schema_validator.validate_sql_against_schema(cand, catalog)
+    if not chk["parse_ok"] or chk["has_hard_error"]:
+        return []
+    return _dedup_valid(sql, [cand], limit=1)
+
+
+# ---------------------------------------------------------------------------
+# 6. v6 high-precision generalizable AST operators
+# ---------------------------------------------------------------------------
+
+def repair_avg_sum_unused_join_to_in(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog | None = None,
+) -> list[str]:
+    """Rewrite `SELECT AVG/SUM(T1.col) FROM T1 JOIN T2 ON T1.k1 = T2.k2` (no GROUP BY,
+    T2 completely unused outside ON) to `WHERE T1.k1 IN (SELECT k2 FROM T2)` to avoid
+    1-to-many join duplication of aggregates.
+    """
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select) or tree.args.get("group") is not None:
+        return []
+    joins = list(tree.args.get("joins") or [])
+    if len(joins) != 1:
+        return []
+    if not any(isinstance(e.unalias(), (exp.Avg, exp.Sum)) for e in tree.expressions):
+        return []
+    frm = tree.args.get("from") or tree.args.get("from_")
+    if not isinstance(frm, exp.From) or not isinstance(frm.this, exp.Table) or not isinstance(joins[0].this, exp.Table):
+        return []
+
+    catalog = schema_validator._as_catalog(schema) if schema is not None else None
+    t1_name, t1_al = frm.this.name, frm.this.alias_or_name.casefold()
+    t2_name, t2_al = joins[0].this.name, joins[0].this.alias_or_name.casefold()
+    on_eq = joins[0].args.get("on")
+    if not isinstance(on_eq, exp.EQ) or not (isinstance(on_eq.this, exp.Column) and isinstance(on_eq.expression, exp.Column)):
+        return []
+
+    on_ids = {id(c) for j in joins if j.args.get("on") is not None for c in j.args["on"].find_all(exp.Column)}
+    non_on_cols = [c for c in tree.find_all(exp.Column) if id(c) not in on_ids]
+    for col in non_on_cols:
+        if isinstance(col.this, exp.Star):
+            if col.table and col.table.casefold() == t2_al:
+                return []
+            continue
+        if col.table:
+            if col.table.casefold() == t2_al:
+                return []
+        elif catalog is not None and not catalog.has_column(t1_name, col.name) and catalog.has_column(t2_name, col.name):
+            return []
+
+    c1, c2 = on_eq.this, on_eq.expression
+    c1_t, c2_t = (c1.table or "").casefold(), (c2.table or "").casefold()
+    if c1_t == t1_al and c2_t == t2_al:
+        k1, k2 = c1, c2
+    elif c2_t == t1_al and c1_t == t2_al:
+        k1, k2 = c2, c1
+    else:
+        return []
+
+    changed = tree.copy()
+    changed.set("joins", [])
+    sub = exp.Select(expressions=[sql_canon.make_column(k2.name)]).from_(
+        exp.Table(this=sql_canon.make_identifier(t2_name))
+    )
+    in_pred = exp.In(this=k1.copy(), query=exp.Subquery(this=sub))
+    w = changed.args.get("where")
+    new_where = exp.And(this=w.this.copy(), expression=in_pred) if (w is not None and w.this is not None) else in_pred
+    changed.set("where", exp.Where(this=new_where))
+    cand = changed.sql(dialect="sqlite")
+    if catalog is not None:
+        chk = schema_validator.validate_sql_against_schema(cand, catalog)
+        if not chk["parse_ok"] or chk["has_hard_error"]:
+            return []
+    return _dedup_valid(sql, [cand], limit=1)
+
+
+def repair_not_exists_outer_pred(sql: str) -> list[str]:
+    """Rewrite `SELECT ... WHERE NOT EXISTS (SELECT ... WHERE ... AND outer_tbl.col op val)`
+    into `SELECT ... EXCEPT SELECT ... WHERE outer_tbl.col op val` when outer predicates
+    were mistakenly placed inside the negated EXISTS subquery.
+    """
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    where = tree.args.get("where")
+    if where is None or where.this is None:
+        return []
+    outer_tables = {al.casefold() for _tn, al, _f in _scope_tables(tree)}
+    if not outer_tables:
+        return []
+
+    top_preds = _split_and_predicates(where.this)
+    candidates: list[str] = []
+    for pred_idx, top_pred in enumerate(top_preds):
+        node = top_pred.this if isinstance(top_pred, exp.Paren) else top_pred
+        if not (isinstance(node, exp.Not) and isinstance(node.this, exp.Exists)):
+            continue
+        ex_n = node.this
+        sub_sel = ex_n.this.this if isinstance(ex_n.this, exp.Subquery) else ex_n.this
+        if not isinstance(sub_sel, exp.Select) or sub_sel.args.get("where") is None:
+            continue
+        sub_tbls = {tb.alias_or_name.casefold() for tb in sub_sel.find_all(exp.Table)}
+        moved_preds: list[exp.Expression] = []
+        for sp in _split_and_predicates(sub_sel.args["where"].this):
+            sp_inner = sp.this if isinstance(sp, exp.Paren) else sp
+            if isinstance(sp_inner, exp.EQ) and isinstance(sp_inner.this, exp.Column) and isinstance(sp_inner.expression, exp.Column):
+                continue
+            cols = list(sp.find_all(exp.Column))
+            if cols and all(
+                c.table and c.table.casefold() in outer_tables and c.table.casefold() not in sub_tbls
+                for c in cols
+            ):
+                moved_preds.append(sp.copy())
+        if not moved_preds:
+            continue
+
+        remaining_outer = [p.copy() for i, p in enumerate(top_preds) if i != pred_idx]
+        lhs = tree.copy()
+        lhs.set("distinct", None)
+        lhs.set(
+            "where",
+            exp.Where(this=_combine_and_predicates(remaining_outer)) if remaining_outer else None,
+        )
+        rhs = lhs.copy()
+        rhs_preds = remaining_outer + moved_preds
+        rhs.set("where", exp.Where(this=_combine_and_predicates(rhs_preds)))
+        cand = exp.Except(this=lhs, expression=rhs, distinct=True).sql(dialect="sqlite")
+        candidates.append(cand)
+
+    return _dedup_valid(sql, candidates, limit=2)
+
+
+def repair_most_groupby_sum(
+    sql: str,
+    question: str = "",
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """On `pub_FAIL` 1-row scalar vs 1-row `ORDER BY num LIMIT 1` (no GROUP BY, superlative cue),
+    rewrite `SELECT g FROM t ORDER BY num LIMIT 1` into `SELECT g FROM t GROUP BY g ORDER BY SUM(num) DESC/ASC LIMIT 1`.
+    """
+    if feedback is None or example is None or not feedback.get("ok"):
+        return []
+    fb_rc = feedback.get("row_count", len(feedback.get("rows") or []))
+    ex_rc = example.get("row_count", len(example.get("rows") or []))
+    if fb_rc != 1 or ex_rc != 1:
+        return []
+    if not re.search(r"\b(most|highest|largest|greatest|lowest|smallest|least|total)\b", question or "", re.I):
+        return []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select) or tree.args.get("group") or tree.args.get("having"):
+        return []
+    if len(tree.expressions) != 1 or any(e.find(exp.AggFunc) for e in tree.expressions):
+        return []
+    ord_n = tree.args.get("order")
+    lim_n = tree.args.get("limit")
+    if ord_n is None or lim_n is None or len(ord_n.expressions) != 1:
+        return []
+    p0 = tree.expressions[0].unalias()
+    o0 = ord_n.expressions[0]
+    if not isinstance(p0, exp.Column) or not isinstance(o0.this, exp.Column):
+        return []
+    if p0.name.casefold() == o0.this.name.casefold():
+        return []
+
+    prefer_asc = bool(re.search(r"\b(lowest|smallest|least)\b", question or "", re.I)) and not bool(
+        re.search(r"\b(most|highest|largest|greatest)\b", question or "", re.I)
+    )
+    directions = (False, True) if prefer_asc else (True, False)
+    candidates: list[str] = []
+    for desc in directions:
+        changed = tree.copy()
+        changed.set("distinct", None)
+        changed.set("group", exp.Group(expressions=[p0.copy()]))
+        changed.set("order", exp.Order(expressions=[exp.Ordered(this=exp.Sum(this=o0.this.copy()), desc=desc)]))
+        candidates.append(changed.sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates, limit=2)
+
+
+def repair_unmentioned_leaf_count_join(
+    sql: str,
+    question: str = "",
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog | None = None,
+) -> list[str]:
+    """Trim an unmentioned leaf JOIN on 2+-join COUNT(leaf.col) queries when `col` exists on
+    the preceding joined table, rewriting COUNT(leaf.col) to COUNT(*).
+    """
+    if not question or schema is None:
+        return []
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    joins = list(tree.args.get("joins") or [])
+    if len(joins) < 2:
+        return []
+    last_j, prev_j = joins[-1], joins[-2]
+    if not (isinstance(last_j.this, exp.Table) and isinstance(prev_j.this, exp.Table)):
+        return []
+    j_name = last_j.this.name
+    j_al = last_j.this.alias_or_name.casefold()
+    parent_name = prev_j.this.name
+    q_low = question.lower()
+    j_toks = re.findall(r"[a-z]{4,}", (j_name or "").lower())
+    if not j_toks or any(tok in q_low or tok.rstrip("s") in q_low for tok in j_toks):
+        return []
+
+    catalog = schema_validator._as_catalog(schema)
+    matching_cnt = False
+    for expr in tree.expressions:
+        for cnt in expr.find_all(exp.Count):
+            if isinstance(cnt.this, exp.Column) and cnt.this.table and cnt.this.table.casefold() == j_al:
+                if catalog.has_column(parent_name, cnt.this.name):
+                    matching_cnt = True
+    if not matching_cnt:
+        return []
+
+    for clause in ("where", "group", "having", "order"):
+        clause_node = tree.args.get(clause)
+        if clause_node is not None and any(
+            c.table and c.table.casefold() == j_al for c in clause_node.find_all(exp.Column)
+        ):
+            return []
+
+    changed = tree.copy()
+    changed.set("joins", [j.copy() for j in joins[:-1]])
+    for expr in changed.expressions:
+        for cnt in expr.find_all(exp.Count):
+            if isinstance(cnt.this, exp.Column) and cnt.this.table and cnt.this.table.casefold() == j_al:
+                cnt.set("this", exp.Star())
+    cand = changed.sql(dialect="sqlite")
+    chk = schema_validator.validate_sql_against_schema(cand, catalog)
+    if not chk["parse_ok"] or chk["has_hard_error"]:
+        return []
+    return _dedup_valid(sql, [cand], limit=1)
+
+
+def repair_both_exists_to_intersect(
+    sql: str,
+    question: str = "",
+) -> list[str]:
+    """On `both ...` queries with `col = 'A' AND EXISTS (... col2 = 'B')` (non-negated),
+    rewrite into `SELECT ... WHERE col = 'A' INTERSECT SELECT ... WHERE col = 'B'`.
+    """
+    if not question or not re.search(r"\bboth\b", question, re.I):
+        return []
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    where = tree.args.get("where")
+    if where is None or where.this is None:
+        return []
+    exists_nodes = [
+        n for n in where.find_all(exp.Exists)
+        if not isinstance(n.parent, exp.Not)
+    ]
+    if not exists_nodes:
+        return []
+
+    preds = _split_and_predicates(where.this)
+    eq_lits: list[tuple[exp.Column, str]] = []
+    for p in preds:
+        pair = _pred_eq_string_col_and_lit(p)
+        if pair is not None:
+            eq_lits.append(pair)
+    if len(eq_lits) != 1:
+        return []
+    c_main, lit_main = eq_lits[0]
+
+    candidates: list[str] = []
+    for ex_n in exists_nodes:
+        for p_sub in ex_n.find_all(exp.EQ):
+            sub_pair = _pred_eq_string_col_and_lit(p_sub)
+            if sub_pair is None:
+                continue
+            _c_sub, lit_sub = sub_pair
+            if lit_sub == lit_main:
+                continue
+            s1 = tree.copy()
+            s1.set("distinct", None)
+            s1.set("where", exp.Where(this=exp.EQ(this=c_main.copy(), expression=exp.Literal.string(lit_main))))
+            s2 = tree.copy()
+            s2.set("distinct", None)
+            s2.set("where", exp.Where(this=exp.EQ(this=c_main.copy(), expression=exp.Literal.string(lit_sub))))
+            candidates.append(exp.Intersect(this=s1, expression=s2, distinct=True).sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates, limit=2)
+
+
+# ---------------------------------------------------------------------------
+# 10. v7 pure-CPU generalizable operators
+# ---------------------------------------------------------------------------
+
+
+def _const_literal_text(node: exp.Expression) -> str | None:
+    if isinstance(node, exp.Literal):
+        return str(node.this)
+    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal):
+        return f"-{node.this.this}"
+    return None
+
+
+def _combine_and_preds(preds: list[exp.Expression]) -> exp.Expression:
+    expr = preds[0].copy()
+    for p in preds[1:]:
+        p_copy = p.copy()
+        if isinstance(p_copy, exp.Or):
+            p_copy = exp.Paren(this=p_copy)
+        expr = exp.And(this=expr, expression=p_copy)
+    return expr
+
+
+def repair_or_and_precedence(
+    sql: str,
+    question: str = "",
+) -> list[str]:
+    """On `either ...` questions with `col IN (v1, v2) AND rest`, generate `col = v1 OR (col = v2 AND rest)`
+    re-groupings so OR/AND operator precedence matches natural language scope.
+    """
+    if not question or not re.search(r"\beither\b", question, re.I):
+        return []
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return []
+    where = tree.args.get("where")
+    if where is None or where.this is None:
+        return []
+
+    preds = _split_and_predicates(where.this)
+    if len(preds) < 2:
+        return []
+
+    q_low = question.lower()
+    candidates: list[str] = []
+
+    for idx, p in enumerate(preds):
+        if not isinstance(p, exp.In) or isinstance(p.parent, exp.Not):
+            continue
+        if p.args.get("query") is not None or not isinstance(p.this, exp.Column):
+            continue
+        vals = list(p.expressions or [])
+        if len(vals) != 2:
+            continue
+        t0, t1 = _const_literal_text(vals[0]), _const_literal_text(vals[1])
+        if t0 is None or t1 is None:
+            continue
+        rest_preds = [q for j, q in enumerate(preds) if j != idx]
+        if not rest_preds:
+            continue
+        rest_expr = _combine_and_preds(rest_preds)
+        if isinstance(rest_expr, exp.Or):
+            rest_expr = exp.Paren(this=rest_expr)
+
+        # Prioritize the ordering where the first literal mentioned in the question stands alone
+        # before `OR (... AND ...)`, while retaining the alternative as fallback.
+        m0 = re.search(rf"(?<![a-z0-9]){re.escape(t0.lower())}(?![a-z0-9])", q_low)
+        m1 = re.search(rf"(?<![a-z0-9]){re.escape(t1.lower())}(?![a-z0-9])", q_low)
+        pos0 = m0.start() if m0 else len(q_low) + 1
+        pos1 = m1.start() if m1 else len(q_low) + 1
+        pairings = (
+            [(vals[1], vals[0]), (vals[0], vals[1])]
+            if pos1 < pos0
+            else [(vals[0], vals[1]), (vals[1], vals[0])]
+        )
+        can_union = (
+            not tree.args.get("order")
+            and not tree.args.get("limit")
+            and not any(tree.find_all(exp.AggFunc))
+        )
+        union_cands: list[str] = []
+        or_cands: list[str] = []
+        for va, vb in pairings:
+            lhs_eq = exp.EQ(this=p.this.copy(), expression=va.copy())
+            rhs_and = exp.And(
+                this=exp.EQ(this=p.this.copy(), expression=vb.copy()),
+                expression=rest_expr.copy(),
+            )
+            if can_union:
+                s1 = tree.copy()
+                s1.set("distinct", None)
+                s1.set("where", exp.Where(this=lhs_eq.copy()))
+                s2 = tree.copy()
+                s2.set("distinct", None)
+                s2.set("where", exp.Where(this=rhs_and.copy()))
+                union_cands.append(exp.Union(this=s1, expression=s2, distinct=True).sql(dialect="sqlite"))
+
+            changed = tree.copy()
+            changed.set("where", exp.Where(this=exp.Or(this=lhs_eq, expression=exp.Paren(this=rhs_and))))
+            or_cands.append(changed.sql(dialect="sqlite"))
+        candidates.extend(union_cands + or_cands)
+
+    return _dedup_valid(sql, candidates, limit=3)
+
+
+def repair_in_subquery_fk_col(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog,
+) -> list[str]:
+    """Repair `T_outer.k [NOT] IN (SELECT T_inner.non_fk ...)` when schema links `(T_outer, k)`
+    to a different column on `T_inner`.
+    """
+    tree = sql_canon.parse_query(sql)
+    if tree is None:
+        return []
+    catalog = schema_validator.SchemaCatalog(schema)
+    candidates: list[str] = []
+
+    def _find_in_subqs(root: exp.Expression) -> list[tuple[exp.Select, exp.In]]:
+        found: list[tuple[exp.Select, exp.In]] = []
+        for sel in root.find_all(exp.Select):
+            for clause in (sel.args.get("where"), sel.args.get("having")):
+                if clause is None:
+                    continue
+                for n in clause.find_all(exp.In):
+                    if n.args.get("query") is not None and isinstance(n.this, exp.Column):
+                        found.append((sel, n))
+        return found
+
+    matches = _find_in_subqs(tree)
+    for idx, (sel, in_node) in enumerate(matches):
+        sub_wrap = in_node.args.get("query")
+        inner_sel = sub_wrap.this if isinstance(sub_wrap, exp.Subquery) else sub_wrap
+        if not isinstance(inner_sel, exp.Select) or len(inner_sel.expressions) != 1:
+            continue
+        inner_proj = inner_sel.expressions[0].unalias()
+        if not isinstance(inner_proj, exp.Column) or isinstance(inner_proj.this, exp.Star):
+            continue
+
+        t_out, c_out = _resolve_table_for_column(sel, in_node.this, catalog)
+        t_in, c_in = _resolve_table_for_column(inner_sel, inner_proj, catalog)
+        if not t_out or not c_out or not t_in or not c_in:
+            continue
+        t_out_cf, c_out_cf = t_out.casefold(), c_out.casefold()
+        t_in_cf, c_in_cf = t_in.casefold(), c_in.casefold()
+        if t_out_cf == t_in_cf:
+            continue
+        cur_pair = ((t_out_cf, c_out_cf), (t_in_cf, c_in_cf))
+        if cur_pair in catalog.declared_fks or cur_pair in catalog.implicit_fks:
+            continue
+
+        fk_targets: list[str] = []
+        for (a_t, a_c), (b_t, b_c) in sorted(catalog.declared_fks):
+            if a_t == t_out_cf and a_c == c_out_cf and b_t == t_in_cf and b_c != c_in_cf:
+                fk_targets.append(b_c)
+        if not fk_targets:
+            for (a_t, a_c), (b_t, b_c) in sorted(catalog.implicit_fks):
+                if a_t == t_out_cf and a_c == c_out_cf and b_t == t_in_cf and b_c != c_in_cf:
+                    fk_targets.append(b_c)
+
+        in_tbl_entry = catalog.tables.get(t_in_cf)
+        if not fk_targets or not in_tbl_entry:
+            continue
+
+        for target_c_low in fk_targets:
+            col_info = in_tbl_entry["columns"].get(target_c_low)
+            if not col_info:
+                continue
+            changed = tree.copy()
+            _sel_c, in_c = _find_in_subqs(changed)[idx]
+            sub_c = in_c.args.get("query")
+            inner_c = sub_c.this if isinstance(sub_c, exp.Subquery) else sub_c
+            if not isinstance(inner_c, exp.Select) or not inner_c.expressions:
+                continue
+            proj_expr = inner_c.expressions[0]
+            col_node = proj_expr.this if isinstance(proj_expr, exp.Alias) else proj_expr
+            if isinstance(col_node, exp.Column):
+                new_col = sql_canon.make_column(col_info["name"], table=col_node.table or None)
+                col_node.replace(new_col)
+                candidates.append(changed.sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates, limit=3)
+
+
+def repair_groupby_to_in_subquery(
+    sql: str,
+    feedback: dict[str, Any] | None = None,
+    example: dict[str, Any] | None = None,
+) -> list[str]:
+    """Expand a single-table collapsed `GROUP BY grp HAVING ...` query projecting non-agg cols
+    into `WHERE grp IN (SELECT grp FROM ... GROUP BY grp HAVING ...)` when `0 < fb_rc < ex_rc`.
+    """
+    if feedback is not None and example is not None:
+        ex_rc = example.get("row_count", len(example.get("rows") or []))
+        fb_rc = feedback.get("row_count") or 0
+        if ex_rc <= 0 or fb_rc <= 0 or fb_rc >= ex_rc:
+            return []
+
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select) or tree.args.get("joins"):
+        return []
+    if len(_scope_tables(tree)) != 1:
+        return []
+
+    group = tree.args.get("group")
+    having = tree.args.get("having")
+    if group is None or having is None or len(group.expressions or []) != 1:
+        return []
+    grp_expr = group.expressions[0]
+    if not isinstance(grp_expr, exp.Column) or isinstance(grp_expr.this, exp.Star):
+        return []
+
+    # Require non-aggregate projection strictly different from the grouped column.
+    if not tree.expressions or any(any(e.find_all(exp.AggFunc)) for e in tree.expressions):
+        return []
+    proj_cols = [e.unalias() for e in tree.expressions]
+    if not all(isinstance(c, exp.Column) and not isinstance(c.this, exp.Star) for c in proj_cols):
+        return []
+    grp_low = grp_expr.name.casefold()
+    if any(c.name.casefold() == grp_low for c in proj_cols):
+        return []
+
+    order = tree.args.get("order")
+    if order is not None and any(order.find_all(exp.AggFunc)):
+        return []
+
+    from_arg = tree.args.get("from") or tree.args.get("from_")
+    if from_arg is None:
+        return []
+    old_where = tree.args.get("where")
+    sub_sel = tree.copy()
+    sub_sel.set("expressions", [grp_expr.copy()])
+    sub_sel.set("order", None)
+    sub_sel.set("limit", None)
+    sub_sel.set("distinct", None)
+    in_pred = exp.In(this=grp_expr.copy(), query=exp.Subquery(this=sub_sel))
+
+    candidates: list[str] = []
+    # Variant 1: preserve existing WHERE predicate alongside `grp IN (SELECT ...)`.
+    out1 = tree.copy()
+    out1.set("group", None)
+    out1.set("having", None)
+    if old_where is not None and old_where.this is not None:
+        w_inner = old_where.this.copy()
+        if isinstance(w_inner, exp.Or):
+            w_inner = exp.Paren(this=w_inner)
+        out1.set("where", exp.Where(this=exp.And(this=w_inner, expression=in_pred.copy())))
+    else:
+        out1.set("where", exp.Where(this=in_pred.copy()))
+    candidates.append(out1.sql(dialect="sqlite"))
+
+    # Variant 2 (when outer WHERE existed): apply outer WHERE only inside subquery.
+    if old_where is not None and old_where.this is not None:
+        out2 = tree.copy()
+        out2.set("group", None)
+        out2.set("having", None)
+        out2.set("where", exp.Where(this=in_pred.copy()))
+        candidates.append(out2.sql(dialect="sqlite"))
+
+    return _dedup_valid(sql, candidates, limit=2)
+
+
+def build_in_scope_probe_query(
+    sql: str,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog | None,
+    limit: int = 8,
+) -> dict[str, Any] | None:
+    """Build a single compound `UNION ALL` probe checking string filter literals across all
+    compatible text columns of every table in scope (`SELECT DISTINCT 'tbl', 'col', "col" ... LIMIT N`).
+    """
+    if schema is None:
+        return None
+    tree = sql_canon.parse_query(sql)
+    if not isinstance(tree, exp.Select):
+        return None
+    catalog = schema_validator.SchemaCatalog(schema)
+    targets = extract_string_filter_targets(sql, schema=catalog)
+    if not targets:
+        return None
+
+    limit_val = max(1, min(int(limit), 50))
+    for tgt in targets:
+        if tgt["op"] not in ("eq", "in"):
+            continue
+        clean_lits = [lit.strip().strip("%_") for lit in tgt["literals"] if lit.strip().strip("%_") and _has_alpha(lit)]
+        if not clean_lits:
+            continue
+
+        # Find matching Select scope for this target.
+        tgt_tbl_low = (tgt["table"] or "").casefold()
+        tgt_col_low = (tgt["column"] or "").casefold()
+        scope_tbls: list[tuple[str, str, bool]] = []
+        for sel in tree.find_all(exp.Select):
+            cur_scope = _scope_tables(sel)
+            if len(cur_scope) >= 2 and (not tgt_tbl_low or any(t.casefold() == tgt_tbl_low for t, _a, _f in cur_scope)):
+                scope_tbls = cur_scope
+                break
+        if len(scope_tbls) < 2:
+            continue
+
+        # Collect candidate (tbl_canon, col_canon), prioritizing other tables in scope first.
+        other_arms: list[tuple[str, str]] = []
+        same_arms: list[tuple[str, str]] = []
+        seen_tc: set[tuple[str, str]] = set()
+        for tname, _al, _is_frm in scope_tbls:
+            t_low = tname.casefold()
+            entry = catalog.tables.get(t_low)
+            if not entry:
+                continue
+            t_canon = entry["name"]
+            for cname in entry["column_order"]:
+                c_low = cname.casefold()
+                if t_low == tgt_tbl_low and c_low == tgt_col_low:
+                    continue
+                if (t_low, c_low) in seen_tc:
+                    continue
+                seen_tc.add((t_low, c_low))
+                info = entry["columns"][c_low]
+                if info["type_family"] not in ("TEXT", "DATETIME", "UNKNOWN", "OTHER"):
+                    continue
+                dest = same_arms if t_low == tgt_tbl_low else other_arms
+                dest.append((t_canon, info["name"]))
+
+        col_pairs = (other_arms + same_arms)[:16]
+        if not col_pairs:
+            continue
+
+        arms: list[exp.Select] = []
+        for t_canon, c_canon in col_pairs:
+            t_ident = exp.Table(this=exp.to_identifier(t_canon, quoted=True))
+            c_ident = exp.column(c_canon, quoted=True)
+            like_conds = [
+                exp.Like(this=c_ident.copy(), expression=exp.Literal.string(f"%{cl}%"))
+                for cl in clean_lits
+            ]
+            cond = like_conds[0]
+            for extra in like_conds[1:]:
+                cond = exp.Or(this=cond, expression=extra)
+            arms.append(
+                exp.select(
+                    exp.Literal.string(t_canon),
+                    exp.Literal.string(c_canon),
+                    c_ident.copy(),
+                )
+                .distinct()
+                .from_(t_ident)
+                .where(cond)
+            )
+
+        compound: exp.Expression = arms[0]
+        for arm in arms[1:]:
+            compound = exp.Union(this=compound, expression=arm, distinct=False)
+        compound = compound.limit(limit_val)
+        compound_sql = compound.sql(dialect="sqlite")
+        if sql_canon.parse_query(compound_sql) is None:
+            continue
+        return {
+            "sql": compound_sql,
+            "table": tgt["table"],
+            "column": tgt["column"],
+            "literals": list(tgt["literals"]),
+            "op": tgt["op"],
+            "probe_kind": "in_scope_union",
+            "is_in_scope_compound": True,
+        }
+
+    return None
+
+
+def rewrite_in_scope_literal_from_probe(
+    sql: str,
+    obs_rows: list[Any],
+    target_literals: list[str],
+    target_table: str | None = None,
+    target_column: str | None = None,
+    schema: list[dict[str, Any]] | schema_validator.SchemaCatalog | None = None,
+    jointrim_max_hops: int = 3,
+) -> list[str]:
+    """Rewrite a failing string predicate onto an in-scope `(table, column)` discovered by
+    `build_in_scope_probe_query`, then apply progressive `repair_jointrim` to drop unused joins.
+    """
+    tree = sql_canon.parse_query(sql)
+    if tree is None or not obs_rows or not target_literals:
+        return []
+    catalog = schema_validator.SchemaCatalog(schema) if schema is not None else None
+
+    hits_by_tc: dict[tuple[str, str], tuple[str, str, list[str]]] = {}
+    for row in obs_rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 3:
+            continue
+        t_hit, c_hit, v_hit = row[0], row[1], row[2]
+        if not t_hit or not c_hit or v_hit is None:
+            continue
+        t_s, c_s, v_s = str(t_hit), str(c_hit), str(v_hit)
+        key = (t_s.casefold(), c_s.casefold())
+        if key not in hits_by_tc:
+            hits_by_tc[key] = (t_s, c_s, [])
+        if v_s not in hits_by_tc[key][2]:
+            hits_by_tc[key][2].append(v_s)
+
+    if not hits_by_tc:
+        return []
+
+    allowed_lits = {lit.casefold() for lit in target_literals}
+    tgt_col_low = target_column.casefold() if target_column else None
+
+    def _find_target_nodes(root: exp.Expression) -> list[tuple[exp.Select, exp.Expression]]:
+        found: list[tuple[exp.Select, exp.Expression]] = []
+        for sel in root.find_all(exp.Select):
+            for clause in (sel.args.get("where"), sel.args.get("having")):
+                if clause is None:
+                    continue
+                for n in clause.walk():
+                    if isinstance(n, exp.EQ):
+                        col = _unwrap_string_col(n.this)
+                        lit = _extract_string_literal(n.expression)
+                        if col is None or lit is None:
+                            continue
+                        if tgt_col_low and col.name.casefold() != tgt_col_low:
+                            continue
+                        if lit.casefold() in allowed_lits:
+                            found.append((sel, n))
+                    elif isinstance(n, exp.In):
+                        col = _unwrap_string_col(n.this)
+                        if col is None or not n.expressions:
+                            continue
+                        if tgt_col_low and col.name.casefold() != tgt_col_low:
+                            continue
+                        lits = [_extract_string_literal(e) for e in n.expressions]
+                        if lits and all(v is not None and v.casefold() in allowed_lits for v in lits):
+                            found.append((sel, n))
+        return found
+
+    matches = _find_target_nodes(tree)
+    if not matches:
+        return []
+
+    # Score candidate (tbl, col, vals) by exact/ci-exact literal hit quality.
+    lit_cfs = {lit.strip().casefold() for lit in target_literals}
+    ranked_hits = sorted(
+        hits_by_tc.values(),
+        key=lambda item: (
+            0 if any(v.strip() in target_literals for v in item[2]) else (
+                1 if any(v.strip().casefold() in lit_cfs for v in item[2]) else 2
+            ),
+            0 if target_table and item[0].casefold() != target_table.casefold() else 1,
+            -len(item[2]),
+        ),
+    )
+
+    swapped_cands: list[str] = []
+    for idx, (sel, orig_node) in enumerate(matches):
+        scope_tbls = _scope_tables(sel)
+        if not scope_tbls:
+            continue
+        alias_for_tbl = {t.casefold(): al for t, al, _f in scope_tbls}
+
+        for t_hit, c_hit, obs_vals in ranked_hits:
+            al_hit = alias_for_tbl.get(t_hit.casefold())
+            if not al_hit:
+                continue
+            new_col_node = sql_canon.make_column(c_hit, table=al_hit if len(scope_tbls) > 1 or orig_node.this.table else None)
+
+            if isinstance(orig_node, exp.EQ):
+                lit = _extract_string_literal(orig_node.expression)
+                if lit is None:
+                    continue
+                if lit in obs_vals:
+                    rw_pairs = [("exact", lit)]
+                else:
+                    rw_pairs = _match_literal_against_observed(lit, obs_vals)
+                if not rw_pairs:
+                    continue
+                for kind, val in rw_pairs[:2]:
+                    changed = tree.copy()
+                    node_c = _find_target_nodes(changed)[idx][1]
+                    if kind == "exact":
+                        node_c.set("this", new_col_node.copy())
+                        node_c.set("expression", exp.Literal.string(val))
+                    elif kind == "lower":
+                        node_c.set("this", exp.Lower(this=new_col_node.copy()))
+                        node_c.set("expression", exp.Lower(this=exp.Literal.string(val)))
+                    elif kind == "like":
+                        node_c.replace(exp.Like(this=new_col_node.copy(), expression=exp.Literal.string(val)))
+                    swapped_cands.append(changed.sql(dialect="sqlite"))
+
+            elif isinstance(orig_node, exp.In):
+                orig_lits = [_extract_string_literal(e) or "" for e in orig_node.expressions]
+                new_lits: list[str] = []
+                for lit in orig_lits:
+                    if lit in obs_vals:
+                        new_lits.append(lit)
+                    else:
+                        rw = _match_literal_against_observed(lit, obs_vals)
+                        ex_choice = next((v for k, v in rw if k == "exact"), None)
+                        new_lits.append(ex_choice if ex_choice is not None else lit)
+                changed = tree.copy()
+                node_c = _find_target_nodes(changed)[idx][1]
+                node_c.set("this", new_col_node.copy())
+                node_c.set("expressions", [exp.Literal.string(v) for v in new_lits])
+                swapped_cands.append(changed.sql(dialect="sqlite"))
+
+    # Expand progressive jointrim up to `jointrim_max_hops`, preferring cleanest trimmed SQL first.
+    trimmed_cands: list[str] = []
+    seen_ids: set[str] = set()
+    frontier = list(swapped_cands)
+    for _hop in range(max(0, int(jointrim_max_hops))):
+        next_frontier: list[str] = []
+        for s_cur in frontier:
+            for jt in repair_jointrim(s_cur, schema=catalog):
+                cid = sql_canon.canonical_identity(jt)
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    trimmed_cands.append(jt)
+                    next_frontier.append(jt)
+        if not next_frontier:
+            break
+        frontier = next_frontier
+
+    trimmed_cands.sort(key=lambda s: sql_canon.extract_ast_features(s)["join_count"])
+    return _dedup_valid(sql, trimmed_cands + swapped_cands, limit=4)

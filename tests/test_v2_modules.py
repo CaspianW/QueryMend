@@ -396,6 +396,35 @@ class SchemaValidatorTests(unittest.TestCase):
         )
         self.assertEqual(via_dispatch, repairs)
 
+    def test_v7_forbid_self_join_on(self):
+        schema_sw = [
+            {
+                "name": "train",
+                "columns": [
+                    {"name": "train_id", "type": "INT", "pk": 1},
+                    {"name": "origin", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "route",
+                "columns": [
+                    {"name": "train_id", "type": "INT", "pk": 1},
+                    {"name": "station_id", "type": "INT", "pk": 1},
+                ],
+                "foreign_keys": [{"from": "train_id", "table": "train", "to": "train_id"}],
+            },
+        ]
+        bad_sql = "SELECT t.origin FROM train t JOIN route ON t.train_id = route.station_id WHERE t.train_id = route.train_id"
+        self.assertTrue(schema_validator._has_self_table_join_on("SELECT train.origin FROM train JOIN route ON route.station_id = route.train_id"))
+        self.assertFalse(schema_validator._has_self_table_join_on("SELECT train.origin FROM train JOIN route ON train.train_id = route.train_id"))
+        miss_sql = "SELECT t.train_id FROM train t JOIN route ON route.missing_col = 1 WHERE t.origin = 'Chennai'"
+        rep_guarded = schema_validator.repair_missing_column(
+            miss_sql, "route.missing_col", schema_sw, forbid_self_join_on=True
+        )
+        self.assertFalse(any(schema_validator._has_self_table_join_on(c) for c in rep_guarded))
+        self.assertFalse(schema_validator._has_self_table_join_on(bad_sql))
+
 
 class RepairsV2Tests(unittest.TestCase):
     def test_feedback_diff_classifier_all_signals(self):
@@ -950,6 +979,498 @@ class RepairsV2Tests(unittest.TestCase):
         )[0]
         rows = conn.execute(step3).fetchall()
         self.assertEqual(rows, [("Tagore",)])
+
+    def test_v4_all_any_and_pub_fail_ast_operators(self):
+        # 1. ALL/ANY rewrite
+        r_all = repairs_v2.repair_all_any_subquery(
+            "SELECT name FROM instructor WHERE salary > ALL (SELECT salary FROM instructor WHERE dept = 'Bio')"
+        )
+        self.assertTrue(r_all)
+        self.assertIn("MAX(salary)", r_all[0])
+
+        r_any_neg = repairs_v2.repair_all_any_subquery(
+            "SELECT pid FROM p WHERE dt < ANY (SELECT s.dt FROM p s)",
+            question="Which problems were reported before the date of any problem reported by staff?",
+        )
+        self.assertTrue(r_any_neg)
+        self.assertIn("MIN(", r_any_neg[0])
+
+        # 2. HAVING COUNT(*) = (SELECT MIN/MAX(...)) -> ORDER BY COUNT(*) ASC/DESC LIMIT 1
+        r_hmin = repairs_v2.repair_having_minmax_to_order_limit1(
+            "SELECT dest FROM flight GROUP BY dest HAVING COUNT(*) = (SELECT MIN(c) FROM (SELECT COUNT(*) AS c FROM flight GROUP BY dest))",
+            ordered=True,
+            feedback={"ok": True, "row_count": 2, "rows": [["BOS"], ["HNL"]]},
+            example={"columns": ["dest"], "row_count": 1, "rows": [["BOS"]]},
+        )
+        self.assertTrue(r_hmin)
+        self.assertIn("ORDER BY COUNT(*) ASC LIMIT 1", r_hmin[0])
+        self.assertNotIn("HAVING", r_hmin[0])
+
+        # 3. Unwrap spurious outer SUM/AVG/MIN/MAX
+        r_unwrap = repairs_v2.repair_unwrap_spurious_aggregate(
+            "SELECT SUM(Total_Horses) AS total_horses FROM farm",
+            feedback={"ok": True, "row_count": 1, "rows": [[18949.5]]},
+            example={"columns": ["Total_Horses"], "row_count": 4, "rows": [[2546.9], [5308.2]]},
+        )
+        self.assertEqual(r_unwrap, ["SELECT Total_Horses FROM farm"])
+
+        # 4. Bogus 2-table suspicious_non_fk_join -> UNION
+        union_schema = [
+            {
+                "name": "Customers",
+                "columns": [
+                    {"name": "customer_id", "type": "INTEGER", "pk": 1},
+                    {"name": "phone_number", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "Staff",
+                "columns": [
+                    {"name": "staff_id", "type": "INTEGER", "pk": 1},
+                    {"name": "phone_number", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+        ]
+        r_union = repairs_v2.repair_bogus_join_to_union(
+            "SELECT Customers.phone_number, Staff.phone_number FROM Customers JOIN Staff ON Customers.customer_id = Staff.staff_id",
+            schema=union_schema,
+            feedback={"ok": True, "row_count": 6},
+            example={"columns": ["phone_number"], "row_count": 12},
+        )
+        self.assertTrue(r_union)
+        self.assertIn("UNION", r_union[0])
+        self.assertNotIn("JOIN", r_union[0])
+
+        # 5. both ... and + IN (v1, v2) -> INTERSECT
+        r_inter = repairs_v2.repair_both_in_to_intersect(
+            "SELECT DISTINCT Location FROM cinema WHERE Openning_year IN (2010, 2011)",
+            question="Show locations opened in both 2010 and 2011",
+        )
+        self.assertTrue(r_inter)
+        self.assertIn("INTERSECT", r_inter[0])
+        self.assertNotIn("DISTINCT", r_inter[0])
+
+        # 6. Same-named projected column table swap on 0 row overlap
+        swap_schema = [
+            {"name": "photos", "columns": [{"name": "id", "type": "INT", "pk": 1}, {"name": "camera_lens_id", "type": "INT", "pk": 0}, {"name": "name", "type": "TEXT", "pk": 0}], "foreign_keys": [{"table": "camera_lens", "from": "camera_lens_id", "to": "id"}]},
+            {"name": "camera_lens", "columns": [{"name": "id", "type": "INT", "pk": 1}, {"name": "name", "type": "TEXT", "pk": 0}, {"name": "brand", "type": "TEXT", "pk": 0}], "foreign_keys": []},
+        ]
+        r_swap = repairs_v2.repair_same_col_table_swap(
+            "SELECT photos.name FROM photos JOIN camera_lens ON photos.camera_lens_id = camera_lens.id WHERE camera_lens.brand = 'Sigma'",
+            schema=swap_schema,
+            feedback={"ok": True, "row_count": 2, "rows": [["monkey"], ["grass"]]},
+            example={"columns": ["name"], "row_count": 2, "rows": [["Sigma 19mm"]]},
+        )
+        self.assertTrue(r_swap)
+        self.assertIn("camera_lens.name", r_swap[0])
+
+        # 7. Duplicate group key GROUP BY non_pk -> PK
+        dup_schema = [
+            {"name": "party", "columns": [{"name": "Party_ID", "type": "INT", "pk": 1}, {"name": "Party", "type": "TEXT", "pk": 0}], "foreign_keys": []},
+            {"name": "election", "columns": [{"name": "Delegate", "type": "INT", "pk": 1}, {"name": "Party", "type": "INT", "pk": 0}], "foreign_keys": [{"table": "party", "from": "Party", "to": "Party_ID"}]},
+        ]
+        r_dup = repairs_v2.repair_duplicate_groupby_to_pk(
+            "SELECT party.Party, COUNT(*) FROM party JOIN election ON party.Party_ID = election.Party GROUP BY party.Party",
+            schema=dup_schema,
+            feedback={"ok": True, "row_count": 3},
+            example={"columns": ["Party", "COUNT(*)"], "row_count": 4, "rows": [["Democratic", 3], ["Liberal", 2], ["Democratic", 1]]},
+        )
+        self.assertTrue(r_dup)
+        self.assertIn("GROUP BY party.Party_ID", r_dup[0])
+
+        # 8. Binary probe mapping ('logged_in'/'yes'/'no' -> '1'/'0')
+        r_bin = repairs_v2.rewrite_literals_from_probe(
+            "SELECT COUNT(*) FROM Users WHERE user_login = 'logged_in'",
+            "user_login",
+            ["1", "0"],
+            allow_binary_map=True,
+        )
+        self.assertEqual(r_bin, ["SELECT COUNT(*) FROM Users WHERE user_login = '1'"])
+        self.assertEqual(
+            repairs_v2.rewrite_literals_from_probe(
+                "SELECT COUNT(*) FROM Users WHERE user_login = 'logged_in'",
+                "user_login",
+                ["1", "0"],
+                allow_binary_map=False,
+            ),
+            [],
+        )
+
+    def test_v5_repair_operators(self):
+        # 1. Lexical same-table sibling column substitution (including numeric agg/cast on VARCHAR column)
+        ps_schema = [
+            {
+                "name": "Product_Suppliers",
+                "columns": [
+                    {"name": "product_id", "type": "INTEGER", "pk": 1},
+                    {"name": "supplier_id", "type": "INTEGER", "pk": 2},
+                    {"name": "date_supplied_from", "type": "DATETIME", "pk": 0},
+                    {"name": "total_amount_purchased", "type": "VARCHAR(80)", "pk": 0},
+                    {"name": "total_value_purchased", "type": "DECIMAL(19,4)", "pk": 0},
+                ],
+                "foreign_keys": [],
+            }
+        ]
+        sql_lex = (
+            "SELECT DISTINCT supplier_id FROM Product_Suppliers "
+            "GROUP BY supplier_id "
+            "HAVING AVG(CAST(total_value_purchased AS REAL)) > 50000 "
+            "OR AVG(CAST(total_value_purchased AS REAL)) < 30000"
+        )
+        r_lex = repairs_v2.repair_lexical_column_substitution(
+            sql_lex,
+            ps_schema,
+            question="Find the id of suppliers whose average amount purchased for each product is above 50000 or below 30000.",
+        )
+        self.assertTrue(r_lex)
+        self.assertIn("total_amount_purchased", r_lex[0])
+        self.assertNotIn("total_value_purchased", r_lex[0])
+        self.assertNotIn("date_supplied_from", r_lex[0])
+
+        # 2. Alphabetical ORDER BY *_id FK resolution -> referenced text column
+        alpha_schema = [
+            {
+                "name": "Suppliers",
+                "columns": [
+                    {"name": "supplier_id", "type": "INTEGER", "pk": 1},
+                    {"name": "supplier_name", "type": "VARCHAR(80)", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "Addresses",
+                "columns": [
+                    {"name": "address_id", "type": "INTEGER", "pk": 1},
+                    {"name": "address_details", "type": "VARCHAR(255)", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "Supplier_Addresses",
+                "columns": [
+                    {"name": "supplier_id", "type": "INTEGER", "pk": 1},
+                    {"name": "address_id", "type": "INTEGER", "pk": 2},
+                ],
+                "foreign_keys": [
+                    {"from": "supplier_id", "table": "Suppliers", "to": "supplier_id"},
+                    {"from": "address_id", "table": "Addresses", "to": "address_id"},
+                ],
+            },
+        ]
+        sql_alpha = (
+            "SELECT Suppliers.supplier_name FROM Suppliers "
+            "JOIN Supplier_Addresses ON Suppliers.supplier_id = Supplier_Addresses.supplier_id "
+            "ORDER BY Supplier_Addresses.address_id ASC"
+        )
+        r_alpha = repairs_v2.repair_alpha_order_fk(
+            sql_alpha,
+            alpha_schema,
+            question="List the name of all suppliers in the alphabetical order of their addresses.",
+            ordered=True,
+        )
+        self.assertTrue(r_alpha)
+        self.assertIn("JOIN Addresses", r_alpha[0])
+        self.assertIn("ORDER BY Addresses.address_details", r_alpha[0])
+        # Without alphabetical cue and allow_without_alpha_cue=False, must stay inactive even if ordered=True.
+        self.assertEqual(
+            repairs_v2.repair_alpha_order_fk(
+                sql_alpha, alpha_schema, question="List suppliers by rental.", ordered=True
+            ),
+            [],
+        )
+
+        # 3. Hallucinated filter stripping + jointrim while sparing booleans & short codes
+        hall_schema = [
+            {
+                "name": "Restaurant",
+                "columns": [{"name": "ResID", "type": "INT", "pk": 1}, {"name": "ResName", "type": "TEXT", "pk": 0}],
+                "foreign_keys": [],
+            },
+            {
+                "name": "Restaurant_Type",
+                "columns": [{"name": "ResTypeID", "type": "INT", "pk": 1}, {"name": "ResTypeName", "type": "TEXT", "pk": 0}],
+                "foreign_keys": [],
+            },
+        ]
+        sql_hall = (
+            "SELECT r.ResName FROM Restaurant AS r "
+            "JOIN Restaurant_Type AS rt ON r.ResID = rt.ResTypeID "
+            "WHERE r.ResName = 'Subway' AND LOWER(rt.ResTypeName) = LOWER('Type of Restaurant')"
+        )
+        r_hall = repairs_v2.repair_hallucinated_filter(
+            sql_hall, question="What is the rating of Subway?", schema=hall_schema
+        )
+        self.assertTrue(r_hall)
+        self.assertNotIn("Type of Restaurant", r_hall[0])
+        self.assertNotIn("Restaurant_Type", r_hall[0])
+        self.assertEqual(
+            repairs_v2.repair_hallucinated_filter(
+                "SELECT r.ResName FROM Restaurant r WHERE r.ResName = 'US' AND r.Open = 'true'",
+                question="Show restaurants.",
+                schema=hall_schema,
+            ),
+            [],
+        )
+
+    def test_v6_repair_operators(self):
+        # 1. hallucinated_filter_v6: unmentioned bool filter, contaminated-alias companion filter, multi-hop jointrim
+        hall2_schema = [
+            {"name": "Restaurant", "columns": [{"name": "ResID", "type": "INT", "pk": 1}, {"name": "ResName", "type": "TEXT", "pk": 0}], "foreign_keys": []},
+            {"name": "Type_Of_Restaurant", "columns": [{"name": "ResID", "type": "INT", "pk": 0}, {"name": "ResTypeID", "type": "INT", "pk": 0}], "foreign_keys": []},
+            {"name": "Restaurant_Type", "columns": [{"name": "ResTypeID", "type": "INT", "pk": 1}, {"name": "ResTypeName", "type": "TEXT", "pk": 0}, {"name": "ResTypeDescription", "type": "TEXT", "pk": 0}], "foreign_keys": []},
+        ]
+        sql_contam = (
+            "SELECT r.ResName FROM Restaurant AS r "
+            "JOIN Type_Of_Restaurant AS tor ON r.ResID = tor.ResID "
+            "JOIN Restaurant_Type AS rt ON tor.ResTypeID = rt.ResTypeID "
+            "WHERE rt.ResTypeName = 'Type of Restaurant' AND rt.ResTypeDescription = 'Subway'"
+        )
+        r_contam = repairs_v2.repair_hallucinated_filter(
+            sql_contam,
+            question="How many ratings does Subway have?",
+            schema=hall2_schema,
+            include_unmentioned_bool=True,
+            drop_contaminated_alias_preds=True,
+            jointrim_hops=3,
+        )
+        self.assertTrue(r_contam)
+        self.assertNotIn("Type_Of_Restaurant", r_contam[0])
+        self.assertNotIn("Restaurant_Type", r_contam[0])
+        self.assertNotIn("WHERE", r_contam[0].upper())
+
+        r_bool = repairs_v2.repair_hallucinated_filter(
+            "SELECT COUNT(*) FROM Debate_People dp WHERE dp.If_Affirmative_Win = FALSE AND dp.Won = TRUE",
+            question="How many debates were won?",
+            include_unmentioned_bool=True,
+        )
+        self.assertTrue(r_bool)
+        self.assertNotIn("If_Affirmative_Win", r_bool[0])
+        self.assertIn("Won = TRUE", r_bool[0])
+
+        # 2. AVG/SUM unused JOIN -> IN (SELECT ...)
+        r_avgin = repairs_v2.repair_avg_sum_unused_join_to_in(
+            "SELECT AVG(p.age) FROM Person p JOIN Works w ON p.id = w.pid",
+        )
+        self.assertEqual(
+            r_avgin,
+            ["SELECT AVG(p.age) FROM Person AS p WHERE p.id IN (SELECT pid FROM Works)"],
+        )
+        self.assertEqual(
+            repairs_v2.repair_avg_sum_unused_join_to_in(
+                "SELECT AVG(p.age) FROM Person p JOIN Works w ON p.id = w.pid WHERE w.role = 'eng'"
+            ),
+            [],
+        )
+
+        # 3. NOT EXISTS (... outer_pred) -> EXCEPT
+        r_ne = repairs_v2.repair_not_exists_outer_pred(
+            "SELECT DISTINCT s.sid FROM Sailors s WHERE NOT EXISTS (SELECT 1 FROM Reserves r WHERE r.sid = s.sid AND s.rating > 5)"
+        )
+        self.assertTrue(r_ne)
+        self.assertIn("EXCEPT", r_ne[0])
+        self.assertIn("s.rating > 5", r_ne[0])
+
+        # 4. most_groupby_sum_pub_fail
+        r_mgb = repairs_v2.repair_most_groupby_sum(
+            "SELECT o.cust FROM orders o ORDER BY o.amount DESC LIMIT 1",
+            question="Which customer spent the most total amount?",
+            feedback={"ok": True, "row_count": 1, "rows": [["Alice"]]},
+            example={"columns": ["cust"], "row_count": 1, "rows": [["Bob"]]},
+        )
+        self.assertTrue(r_mgb)
+        self.assertIn("GROUP BY o.cust", r_mgb[0])
+        self.assertIn("SUM(o.amount)", r_mgb[0])
+
+        # 5. drop_unment_leaf_count_join
+        leaf_schema = [
+            {"name": "Policies", "columns": [{"name": "Policy_ID", "type": "INT", "pk": 1}], "foreign_keys": []},
+            {"name": "Settlements", "columns": [{"name": "Settlement_ID", "type": "INT", "pk": 1}, {"name": "Policy_ID", "type": "INT", "pk": 0}], "foreign_keys": []},
+            {"name": "Payments", "columns": [{"name": "Payment_ID", "type": "INT", "pk": 1}, {"name": "Settlement_ID", "type": "INT", "pk": 0}], "foreign_keys": []},
+        ]
+        r_lc = repairs_v2.repair_unmentioned_leaf_count_join(
+            "SELECT p.Policy_ID, COUNT(pay.Settlement_ID) FROM Policies p "
+            "JOIN Settlements s ON p.Policy_ID = s.Policy_ID "
+            "JOIN Payments pay ON s.Settlement_ID = pay.Settlement_ID GROUP BY p.Policy_ID",
+            question="How many settlements are under each policy?",
+            schema=leaf_schema,
+        )
+        self.assertTrue(r_lc)
+        self.assertNotIn("Payments", r_lc[0])
+        self.assertIn("COUNT(*)", r_lc[0])
+
+        # 6. both_exists_to_intersect
+        r_be = repairs_v2.repair_both_exists_to_intersect(
+            "SELECT DISTINCT c.name FROM Customers c JOIN Orders o ON c.cid = o.cid "
+            "WHERE LOWER(o.order_status) = LOWER('On Road') "
+            "AND EXISTS (SELECT 1 FROM Order_Items oi WHERE oi.oid = o.oid AND LOWER(oi.item_status) = LOWER('Shipped'))",
+            question="Find customers whose order status is both On Road and Shipped.",
+        )
+        self.assertTrue(r_be)
+        self.assertIn("INTERSECT", r_be[0])
+
+        # 7. repair_single_table_from_swap
+        phone_schema = [
+            {"name": "phone", "columns": [{"name": "Name", "type": "TEXT", "pk": 0}, {"name": "chip_model", "type": "TEXT", "pk": 0}], "foreign_keys": []},
+            {"name": "chip_model", "columns": [{"name": "Model_name", "type": "TEXT", "pk": 1}, {"name": "WiFi", "type": "TEXT", "pk": 0}], "foreign_keys": []},
+        ]
+        r_st = schema_validator.repair_single_table_from_swap(
+            "SELECT COUNT(*) FROM phone WHERE WiFi = 'No'",
+            "WiFi",
+            phone_schema,
+            question="How many phones do not have wifi?",
+        )
+        self.assertEqual(r_st, ["SELECT COUNT(*) FROM chip_model WHERE WiFi = 'No'"])
+        self.assertEqual(
+            schema_validator.repair_missing_column(
+                "SELECT COUNT(*) FROM phone WHERE WiFi = 'No'",
+                "WiFi",
+                phone_schema,
+                question="How many phones do not have wifi?",
+                allow_fk=False,
+                allow_single_table_swap=False,
+            ),
+            [],
+        )
+
+    def test_v7_pure_cpu_operators(self):
+        # 1. repair_or_and_precedence (UNION-first on ungrouped/unordered SELECT, OR fallback)
+        sql_or = "SELECT DISTINCT C.CName FROM Course C WHERE C.Credits IN (1, 3) AND C.Hours = '4'"
+        or_cands = repairs_v2.repair_or_and_precedence(
+            sql_or, question="What courses have either 3 credits, or 1 credit and 4 hours?"
+        )
+        self.assertTrue(or_cands)
+        self.assertIn("UNION", or_cands[0])
+        self.assertNotIn("DISTINCT", or_cands[0].upper())
+        self.assertIn("C.Credits = 3", or_cands[0].split("UNION")[0])
+        self.assertIn("C.Credits = 1 AND C.Hours = '4'", or_cands[0].split("UNION")[1])
+        self.assertTrue(any("= 3 OR (C.Credits = 1 AND C.Hours = '4')" in c for c in or_cands))
+        or_ord = repairs_v2.repair_or_and_precedence(
+            sql_or + " ORDER BY C.CName",
+            question="What courses have either 3 credits, or 1 credit and 4 hours?",
+        )
+        self.assertTrue(or_ord and "= 3 OR (C.Credits = 1 AND C.Hours = '4')" in or_ord[0])
+        self.assertEqual(repairs_v2.repair_or_and_precedence(sql_or, question="List courses"), [])
+
+        # 2. repair_in_subquery_fk_col
+        ph_schema = [
+            {
+                "name": "phone",
+                "columns": [
+                    {"name": "Hardware_Model_name", "type": "TEXT", "pk": 0},
+                    {"name": "chip_model", "type": "TEXT", "pk": 1},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "screen_mode",
+                "columns": [
+                    {"name": "Hardware_Model_name", "type": "TEXT", "pk": 1},
+                    {"name": "Char_cells", "type": "TEXT", "pk": 0},
+                    {"name": "Company_name", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [{"from": "Hardware_Model_name", "table": "phone", "to": "Hardware_Model_name"}],
+            },
+        ]
+        sql_in_sub = (
+            "SELECT p.Hardware_Model_name FROM phone p "
+            "WHERE p.Hardware_Model_name NOT IN (SELECT sm.Char_cells FROM screen_mode sm WHERE sm.Company_name = 'LG')"
+        )
+        in_sub_cands = repairs_v2.repair_in_subquery_fk_col(sql_in_sub, ph_schema)
+        self.assertEqual(
+            in_sub_cands,
+            [
+                "SELECT p.Hardware_Model_name FROM phone AS p "
+                "WHERE NOT p.Hardware_Model_name IN (SELECT sm.Hardware_Model_name FROM screen_mode AS sm WHERE sm.Company_name = 'LG')"
+            ],
+        )
+
+        # 3. repair_groupby_to_in_subquery
+        sql_gb = (
+            "SELECT m.title, m.year FROM Movie m "
+            "WHERE m.director IS NOT NULL GROUP BY m.director HAVING COUNT(DISTINCT m.mID) > 1"
+        )
+        gb_cands = repairs_v2.repair_groupby_to_in_subquery(
+            sql_gb,
+            feedback={"ok": True, "row_count": 1},
+            example={"row_count": 2, "rows": [["E.T.", 1982], ["Raiders", 1981]]},
+        )
+        self.assertTrue(gb_cands)
+        self.assertIn("FROM Movie AS m", gb_cands[0])
+        self.assertIn("m.director IN (SELECT m.director FROM Movie AS m", gb_cands[0])
+        self.assertEqual(
+            repairs_v2.repair_groupby_to_in_subquery(
+                sql_gb, feedback={"ok": True, "row_count": 2}, example={"row_count": 2, "rows": [[1], [2]]}
+            ),
+            [],
+        )
+
+        # 4. build_in_scope_probe_query & rewrite_in_scope_literal_from_probe + jointrim on real SQLite
+        sw_schema = [
+            {
+                "name": "train",
+                "columns": [
+                    {"name": "train_number", "type": "INT", "pk": 1},
+                    {"name": "time", "type": "TEXT", "pk": 0},
+                    {"name": "origin", "type": "TEXT", "pk": 0},
+                    {"name": "destination", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+            {
+                "name": "route",
+                "columns": [
+                    {"name": "train_id", "type": "INT", "pk": 1},
+                    {"name": "station_id", "type": "INT", "pk": 1},
+                ],
+                "foreign_keys": [
+                    {"from": "train_id", "table": "train", "to": "train_number"},
+                    {"from": "station_id", "table": "station", "to": "station_id"},
+                ],
+            },
+            {
+                "name": "station",
+                "columns": [
+                    {"name": "station_id", "type": "INT", "pk": 1},
+                    {"name": "network_name", "type": "TEXT", "pk": 0},
+                ],
+                "foreign_keys": [],
+            },
+        ]
+        sql_scope = (
+            "SELECT train.train_number, train.time FROM train "
+            "JOIN route ON train.train_number = route.train_id "
+            "JOIN station ON route.station_id = station.station_id "
+            "WHERE station.network_name = 'Chennai' AND train.destination = 'Guruvayur'"
+        )
+        probe = repairs_v2.build_in_scope_probe_query(sql_scope, schema=sw_schema, limit=8)
+        self.assertIsNotNone(probe)
+        self.assertTrue(probe["is_in_scope_compound"])
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            "CREATE TABLE train (train_number INT, time TEXT, origin TEXT, destination TEXT);"
+            "CREATE TABLE route (train_id INT, station_id INT);"
+            "CREATE TABLE station (station_id INT, network_name TEXT);"
+            "INSERT INTO train VALUES (16127, '07:40', 'Chennai', 'Guruvayur');"
+            "INSERT INTO station VALUES (1, 'Southern');"
+            "INSERT INTO route VALUES (16127, 1);"
+        )
+        probe_rows = conn.execute(probe["sql"]).fetchall()
+        conn.close()
+        self.assertEqual(probe_rows, [("train", "origin", "Chennai")])
+        rw = repairs_v2.rewrite_in_scope_literal_from_probe(
+            sql_scope,
+            probe_rows,
+            target_literals=probe["literals"],
+            target_table=probe["table"],
+            target_column=probe["column"],
+            schema=sw_schema,
+            jointrim_max_hops=3,
+        )
+        self.assertTrue(rw)
+        self.assertEqual(sql_canon.extract_ast_features(rw[0])["join_count"], 0)
+        self.assertIn("origin = 'Chennai'", rw[0])
 
     def test_zero_heavy_runtime_imports(self):
         forbidden = {"numpy", "scipy", "sklearn", "torch", "pickle"}
